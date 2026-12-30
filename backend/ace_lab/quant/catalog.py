@@ -198,11 +198,12 @@ class CatalogService:
         registry = {}
         for row in self.list_operators()["operators"]:
             name, sig = row["name"], row["signature"]
-            registry[name] = (
-                sig.partition("(")[2].rpartition(")")[0]
-                if "(" in sig
-                else fastexpr.SIGNATURES.get(name, sig)
-            )
+            if name in fastexpr.SIGNATURES:
+                registry[name] = fastexpr.SIGNATURES[name]
+            else:
+                registry[name] = (
+                    sig.partition("(")[2].rpartition(")")[0] if "(" in sig else sig
+                )
         return {"results": fastexpr.validate_batch(expressions, known, registry, multi_field)}
 
     def expression_budget(

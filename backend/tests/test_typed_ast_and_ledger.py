@@ -559,3 +559,57 @@ def test_multiscope_packing_and_generation_guard(lab):
     again = mr.feed(other, {"spec": spec, "field_ids": ["x", "y"]})
     prior = {r["canonical_ast_hash"] for r in rows if r["settings"]["region"] == "TWN"}
     assert prior.isdisjoint(r["canonical_ast_hash"] for r in again["items"])
+
+
+def test_catalog_validator_handles_raw_brain_operator_docstrings(lab):
+    q, mr, _ = lab
+    raw_docs = [
+        ("add", "REGULAR", "add(x, y, filter = false), x + y"),
+        ("max", "REGULAR", "max(x, y, ..)"),
+        ("min", "REGULAR", "min(x, y ..)"),
+        (
+            "bucket",
+            "REGULAR",
+            (
+                "bucket(rank(x), range=\u201c0, 1, 0.1\u201d)\r\nor\r\n"
+                "bucket(rank(x), buckets=\u201c2,5\u201d)"
+            ),
+        ),
+        ("ts_backfill", "REGULAR", "ts_backfill(x,d, k=1)"),
+    ]
+    with q.db.connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO operator_ref(name, scope, signature, updated_at)
+            VALUES (?, ?, ?, 1)
+            ON CONFLICT(name) DO UPDATE SET scope=excluded.scope, signature=excluded.signature
+            """,
+            raw_docs,
+        )
+    exprs = [
+        "add(x, y, z, filter=true)",
+        "add(x, y, z, w, filter=true)",
+        "max(x, y, z)",
+        "bucket(rank(x), range='0,1,0.2')",
+        "ts_backfill(x, 22, ignore=NAN)",
+    ]
+    verdicts = q.catalog.validate_expressions(exprs, fields=["x", "y", "z", "w"])["results"]
+    assert all(v["ok"] for v in verdicts), verdicts
+    rid = mr.create_run("raw_docs_composite", {})["id"]
+    result = mr.feed(
+        rid,
+        {
+            "preview": True,
+            "spec": {
+                "strategy": "composite",
+                "min_fields": 2,
+                "max_fields": 4,
+                "max_ops": 24,
+                "use_backfill": True,
+                "count": 20,
+                "seed": 11,
+            },
+        },
+    )
+    assert len(result["items"]) == 20
+    assert {len(ast_from_dict(r["ast"]).args) for r in result["items"]} == {2, 3, 4}

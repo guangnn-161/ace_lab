@@ -42,7 +42,7 @@ SIGNATURES = {
         "x, scale=1, longscale=1, shortscale=1": "scale",
         "x, constant=0": "scale_down",
         "x, driver=gaussian, sigma=1.0": "quantile",
-        "x, range='', buckets=''": "bucket",
+        "x, range='', buckets='', skipBoth=false, NaNGroup=false": "bucket",
         "x, group": "group_rank group_zscore group_scale group_neutralize group_sum "
         "group_count group_std_dev group_max group_min group_median",
         "x, group, constantCheck=false, tolerance=0.01, scale=1": "group_normalize",
