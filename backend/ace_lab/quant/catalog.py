@@ -150,7 +150,7 @@ class CatalogService:
                         "SELECT * FROM operator_ref WHERE scope=? ORDER BY name", (scope,)
                     )
                     # Existing databases retain operators seeded by older versions.
-                    if scope != "REGULAR" or row["name"] != "ts_ir"
+                    if scope != "REGULAR" or row["name"] not in {"ts_ir", "vec_std_dev"}
                 ]
             }
 

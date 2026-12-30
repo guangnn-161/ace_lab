@@ -10,7 +10,7 @@ SIGNATURES = {
     name: params
     for params, names in {
         "x": "abs sign log sqrt inverse reverse is_nan not densify zscore "
-        "vec_avg vec_sum vec_count vec_max vec_min vec_std_dev "
+        "vec_avg vec_sum vec_count vec_max vec_min vec_stddev "
         "vec_norm vec_range sigmoid tanh arc_cos arc_sin arc_tan exp log_diff s_log_1p days_from_last_change purify",
         "x, y": "divide power signed_power and or greater less equal not_equal greater_equal "
         "less_equal vector_neut vector_proj",

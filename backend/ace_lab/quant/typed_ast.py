@@ -12,7 +12,7 @@ from typing import Literal
 from . import fastexpr as fx
 
 Unit = Literal["MATRIX", "VECTOR", "GROUP", "SCALAR"]
-REDUCERS = ("vec_avg", "vec_sum", "vec_max", "vec_min", "vec_std_dev")
+REDUCERS = ("vec_avg", "vec_sum", "vec_max", "vec_min", "vec_stddev")
 SIZE_MARKERS = ("mktcap", "market_value", "market_cap")
 _COMMUTATIVE = {"add", "multiply", "max", "min", "+", "*"}
 
