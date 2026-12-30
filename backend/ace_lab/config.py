@@ -60,6 +60,7 @@ class Settings:
     katyusha_url: str = "http://127.0.0.1:8766"
     katyusha_token: str | None = field(default=None, repr=False)
     watch_tick_seconds: float = 0
+    acp_timeout: float = 600.0
     webview_rpc_url: str | None = None
     webview_rpc_token: str | None = field(default=None, repr=False)
     master_bridge_secret: str | None = field(default=None, repr=False)
@@ -80,6 +81,8 @@ class Settings:
             raise ValueError("Expected a loopback Katyusha URL without credentials")
         if not math.isfinite(self.watch_tick_seconds) or self.watch_tick_seconds < 0:
             raise ValueError("Invalid watch tick interval")
+        if not math.isfinite(self.acp_timeout) or not 1 <= self.acp_timeout <= 3600:
+            raise ValueError("Invalid ACP timeout")
 
     @property
     def db_path(self) -> Path:
@@ -110,4 +113,5 @@ class Settings:
                 or None
             ),
             watch_tick_seconds=float(option("watch_tick_seconds")),
+            acp_timeout=float(option("acp_timeout")),
         )

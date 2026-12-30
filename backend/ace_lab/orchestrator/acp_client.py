@@ -29,7 +29,8 @@ class ACPClient:
         cwd: str,
         permission_handler: PermissionHandler,
         on_update: Callable[[dict], None],
-        timeout: float = 120,
+        timeout: float | None = None,
+        init_timeout: float = 120,
     ):
         host = "[::1]" if settings.host == "::1" else settings.host
         self.backend_url = f"http://{host}:{settings.port}"
@@ -54,7 +55,8 @@ class ACPClient:
         }
         self.permission_handler = permission_handler
         self.on_update = on_update
-        self.timeout = timeout
+        self.timeout = settings.acp_timeout if timeout is None else timeout
+        self.init_timeout = min(init_timeout, self.timeout) if timeout is not None else init_timeout
         self.session_id = None
         self._sequence = 0
         self._write_lock = Lock()
@@ -129,7 +131,9 @@ class ACPClient:
         if self._cancelled.is_set():
             raise InterruptedError("ACP turn cancelled")
         self._sequence += 1
-        deadline = monotonic() + self.timeout
+        deadline = monotonic() + (
+            self.init_timeout if method in ("initialize", "session/new") else self.timeout
+        )
         self._send(id=self._sequence, method=method, params=params)
         while not self._cancelled.is_set():
             try:

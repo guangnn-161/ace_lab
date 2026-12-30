@@ -1,6 +1,9 @@
+import sys
+
 import pytest
 from ace_lab.api import app
-from ace_lab.config import ensure_safe_subpath
+from ace_lab.config import Settings, ensure_safe_subpath
+from ace_lab.orchestrator.acp_client import ACPClient
 from ace_lab.redaction import is_secret_filename, redact_obj, redact_text
 from fastapi.testclient import TestClient
 
@@ -98,3 +101,45 @@ def test_spa_keeps_api_errors(settings, monkeypatch, tmp_path):
         response = client.get("/api/v1/missing")
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "not_found"
+
+
+def test_acp_timeout_config_and_client(monkeypatch, tmp_path):
+    assert Settings().acp_timeout == 600.0
+    for bad in (0, -1, 9999, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="Invalid ACP timeout"):
+            Settings(acp_timeout=bad)
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "lab.toml").write_text("acp_timeout = 300\n", encoding="utf-8")
+    monkeypatch.setenv("ACE_LAB_CONFIG_DIR", str(cfg))
+    monkeypatch.delenv("ACE_LAB_ACP_TIMEOUT", raising=False)
+    from_toml = Settings.from_env()
+    assert from_toml.acp_timeout == 300.0
+    monkeypatch.setenv("ACE_LAB_ACP_TIMEOUT", "450")
+    assert Settings.from_env().acp_timeout == 450.0
+
+    cmd = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+    default_client = ACPClient(
+        cmd, from_toml, "p1", "t1", str(tmp_path), lambda *_: ("deny", "test"), lambda _: None
+    )
+    try:
+        assert default_client.timeout == 300.0
+        assert default_client.init_timeout == 120
+    finally:
+        default_client.close()
+
+    fast_client = ACPClient(
+        cmd,
+        from_toml,
+        "p1",
+        "t1",
+        str(tmp_path),
+        lambda *_: ("deny", "test"),
+        lambda _: None,
+        timeout=1.5,
+    )
+    try:
+        assert fast_client.timeout == 1.5
+        assert fast_client.init_timeout == 1.5
+    finally:
+        fast_client.close()
