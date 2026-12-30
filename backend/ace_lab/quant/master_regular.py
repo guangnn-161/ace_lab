@@ -483,7 +483,7 @@ class MasterRegularService:
             for candidate in selected:
                 groups[candidate["scope_id"]].append(candidate)
 
-            def report(message):
+            def report(region, message):
                 progress(
                     done=summary["count"], total=total, message=f"Round {round_no} ({region}): {message}",
                     checkpoint={key: summary[key] for key in (
@@ -491,27 +491,34 @@ class MasterRegularService:
                     )} | {"region": region},
                 )
 
-            def on_item(item, _done, _total):
-                cand = by_expression[item["expression"]].popleft()
-                self._record_item(owner, round_id, job_id, cand, item, summary)
-                report(f"{summary['count']}/{total} · {summary['passed']} PASS · {summary['errors']} ERR")
+            by_expression = defaultdict(deque)
+            dispatch = []
 
-            for scope_id, group in groups.items():
+            def on_item(item, _done, _total):
+                cand = by_expression[item["group_index"], item["expression"]].popleft()
+                self._record_item(owner, round_id, job_id, cand, item, summary)
+                report(
+                    scopes[cand["scope_id"]]["region"],
+                    f"{summary['count']}/{total} · {summary['passed']} PASS · {summary['errors']} ERR",
+                )
+
+            for index, (scope_id, group) in enumerate(groups.items()):
                 if should_cancel():
                     raise CancelledError()
                 scope = scopes[scope_id]
-                region = scope["region"]
-                report(f"dispatching {len(group)} candidate(s)")
+                report(scope["region"], f"dispatching {len(group)} candidate(s)")
                 settings = _normalize_sim_settings({
                     **json.loads(scope["settings_json"]),
                     **{key: scope[key] for key in ("instrument", "region", "delay", "universe")},
                 })
-                by_expression = defaultdict(deque)
                 for cand in group:
-                    by_expression[cand["expression"]].append(cand)
-                self.brain.simulate_batch_detailed(
-                    [c["expression"] for c in group], settings, on_item=on_item, should_cancel=should_cancel,
-                )
+                    by_expression[index, cand["expression"].strip()].append(cand)
+                dispatch.append((settings, [c["expression"] for c in group]))
+            policy = json.loads(run["policy_json"] or "{}")
+            self.brain.simulate_groups_detailed(
+                dispatch, batch_size=policy.get("batch_size"), concurrency=policy.get("concurrency"),
+                on_item=on_item, should_cancel=should_cancel,
+            )
             round_state = "COMPLETED"
         except SessionExpired:
             round_state = "WAITING_AUTH"

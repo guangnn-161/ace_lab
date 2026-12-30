@@ -22,6 +22,12 @@ _ID = r"^[a-z0-9-]{1,64}$"
 _SELECTION = "enabled_extensions"
 _CONFIG = Path(".ace-lab/project.toml")
 PROMPT_INDEX_MAX_CHARS = 4000
+MASTER_REGULAR_DISPATCH = (
+    "For Master Regular, stay within the approved budget and prefer staging multiples of 10 "
+    "across scopes with matching settings. Let ACE Lab pack full 10-alpha multi-sim requests "
+    "and dispatch them in parallel with adaptive backoff. Only use a smaller probe or override "
+    "`batch_size` or `concurrency` when the user explicitly requests it."
+)
 
 
 class SkillSyncFailed(Exception):
@@ -276,6 +282,8 @@ class SkillService:
             "Use ace_lab_list_skills() for all enabled skills. Load ace_lab_playbook(name) "
             "or ace_lab_skill(name, component) on demand."
         )
+        if any(s["enabled"] and s["id"] == "wqb-master-regular" for s in skills):
+            guide += "\n" + MASTER_REGULAR_DISPATCH
         lines = []
         for skill in sorted(
             skills, key=lambda s: (persona_id not in s["recommended_personas"], s["id"])

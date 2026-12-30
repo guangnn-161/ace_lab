@@ -269,7 +269,10 @@ class QuantEngine:
         @r.post("/simulate/quick")
         async def simulate_quick(request: Request):
             body = await request.json()
-            return self.sim.quick_simulate(body.get("expressions") or [], body.get("settings") or {}, owner=self._owner())
+            return self.sim.quick_simulate(
+                body.get("expressions") or [], body.get("settings") or {}, owner=self._owner(),
+                batch_size=body.get("batch_size"), concurrency=body.get("concurrency"),
+            )
 
         @r.post("/simulate/batch")
         async def simulate_batch(request: Request):

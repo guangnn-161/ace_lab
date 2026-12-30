@@ -419,11 +419,12 @@ class SimulationService:
         return inserted, bool(passed_gate), summary
 
     def quick_simulate(
-        self, expressions: list[str], settings: dict[str, Any], owner: str | None = None
+        self, expressions: list[str], settings: dict[str, Any], owner: str | None = None,
+        *, batch_size: int | None = None, concurrency: int | None = None,
     ) -> dict[str, Any]:
         cleaned = [str(e).strip() for e in expressions if str(e).strip()]
-        if not cleaned or len(cleaned) > 50:
-            raise ValueError("Provide 1 to 50 expressions.")
+        if not cleaned or len(cleaned) > 200:
+            raise ValueError("Provide 1 to 200 expressions.")
         verdicts = self.catalog.validate_expressions(cleaned)["results"]
         bad = [v for v in verdicts if not v.get("ok")]
         if bad:
@@ -438,6 +439,8 @@ class SimulationService:
                 norm,
                 progress=lambda d, t: progress(done=d, total=t, message=f"Simulated {d}/{t}"),
                 should_cancel=should_cancel,
+                batch_size=batch_size,
+                concurrency=concurrency,
             )
             results = []
             for raw in raw_list:
@@ -455,28 +458,27 @@ class SimulationService:
         acct = owner if owner is not None else self._owner()
 
         def task(progress, should_cancel):
-            total = sum(len(b.get("expressions") or []) for b in batches if isinstance(b, dict))
-            done = 0
+            groups = [
+                (_normalize_sim_settings(b.get("settings") or {}), b["expressions"])
+                for b in batches
+                if isinstance(b, dict) and isinstance(b.get("expressions"), list)
+                and b["expressions"] and isinstance(b.get("settings") or {}, dict)
+            ]
+            items = self.brain.simulate_groups_detailed(
+                groups, batch_size=payload.get("batch_size"), concurrency=payload.get("concurrency"),
+                on_item=lambda _, done, total: progress(
+                    done=done, total=total, message=f"Simulated {done}/{total}"
+                ),
+                should_cancel=should_cancel,
+            )
             all_results = []
-            for b in batches:
-                if should_cancel():
-                    break
-                exprs = [str(e).strip() for e in (b.get("expressions") or []) if str(e).strip()]
-                norm = _normalize_sim_settings(b.get("settings") or {})
-                base_done = done
-                raw_list = self.brain.simulate_expressions(
-                    exprs,
-                    norm,
-                    progress=lambda d, _t, bd=base_done: progress(
-                        done=bd + d, total=max(1, total), message=f"Simulated {bd + d}/{total}"
-                    ),
-                    should_cancel=should_cancel,
-                )
-                done += len(raw_list)
-                for raw in raw_list:
-                    _, _, item = self._upsert_alpha(raw, acct)
+            for result in items:
+                if result["ok"]:
+                    _, _, item = self._upsert_alpha(result["raw"], acct)
                     if item:
                         all_results.append(item)
+            if any(not result["ok"] for result in items):
+                raise RuntimeError("BRAIN simulation failed")
             return {"results": all_results, "count": len(all_results)}
 
         return {"job_id": self.jobs.submit("batch-queue", task)}

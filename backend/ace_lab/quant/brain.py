@@ -4,8 +4,10 @@ import json
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from http.cookiejar import Cookie
@@ -49,6 +51,84 @@ def _retry(response: httpx.Response) -> float:
             return max(0, parsedate_to_datetime(raw).timestamp() - time.time())
         except (ValueError, TypeError, OverflowError):
             return 0
+
+
+def _sleep(delay: float, should_cancel: Callable[[], bool] | None) -> None:
+    while delay > 0:
+        if should_cancel and should_cancel():
+            raise CancelledError()
+        interval = min(delay, 0.25) if should_cancel else delay
+        time.sleep(interval)
+        delay -= interval
+
+
+_Entry = tuple[int, str]
+
+
+@dataclass
+class _Chunk:
+    settings: Row
+    entries: list[_Entry]
+    attempt: int = 0
+
+
+class _SimQueue:
+    """Claim work and adjust the dispatch window under one condition lock."""
+
+    def __init__(self, chunks: list[_Chunk], max_slots: int):
+        self.pending = deque(chunks)
+        self.max_slots = self.limit = max_slots
+        self.in_flight = self.clean_streak = 0
+        self.cooldown_until = 0.0
+        self.condition = threading.Condition()
+        self.abort_event = threading.Event()
+        self.error: BaseException | None = None
+
+    def take(self, cancelled: Callable[[], bool]) -> _Chunk | None:
+        with self.condition:
+            while self.pending or self.in_flight:
+                if cancelled():
+                    raise CancelledError()
+                delay = self.cooldown_until - time.monotonic()
+                if self.pending and self.in_flight < self.limit and delay <= 0:
+                    self.in_flight += 1
+                    return self.pending.popleft()
+                self.condition.wait(min(0.25, delay) if delay > 0 else 0.25)
+            return None
+
+    def on_rate_limit(self, chunk: _Chunk, wait: float) -> None:
+        with self.condition:
+            self.limit = max(1, min(self.limit, self.in_flight) - 1)
+            self.cooldown_until = max(self.cooldown_until, time.monotonic() + wait)
+            self.clean_streak = 0
+            self.in_flight -= 1
+            chunk.attempt += 1
+            self.pending.appendleft(chunk)
+            self.condition.notify_all()
+
+    def finish(self, retries: list[_Chunk], *, clean: bool) -> None:
+        # Publish all sibling work before another worker can see an empty queue.
+        with self.condition:
+            self.in_flight -= 1
+            self.pending.extend(retries)
+            if clean:
+                self.on_success()
+            else:
+                self.clean_streak = 0
+            self.condition.notify_all()
+
+    def on_success(self) -> None:
+        self.clean_streak += 1
+        if self.clean_streak >= max(2, self.limit):
+            self.limit = min(self.max_slots, self.limit + 1)
+            self.clean_streak = 0
+
+    def abort(self, exc: BaseException) -> None:
+        with self.condition:
+            if self.error is None:
+                self.error = exc
+            self.abort_event.set()
+            self.condition.notify_all()
 
 
 def _options(payload: Row) -> Row:
@@ -144,6 +224,8 @@ class BrainClient:
         self._options = settings.home / "data/wqb_options.json"
         self._transport = transport
         self._hub = submission_hub
+        self._sim_batch_size = settings.sim_batch_size
+        self._sim_concurrency = settings.sim_concurrency
         self._lock = threading.RLock()
         self._client = self._new_client()
         self._ticket: Row = {}
@@ -179,7 +261,13 @@ class BrainClient:
             )
 
     def _new_client(self) -> httpx.Client:
-        return httpx.Client(base_url=_API, transport=self._transport, trust_env=False, timeout=30)
+        return httpx.Client(
+            base_url=_API, transport=self._transport, trust_env=False, timeout=30,
+            limits=httpx.Limits(
+                max_connections=max(24, self._sim_concurrency * 3),
+                max_keepalive_connections=max(12, self._sim_concurrency * 2),
+            ),
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -534,8 +622,9 @@ class BrainClient:
                         self._reset()
                 raise SessionExpired("BRAIN session expired")
             delay = _retry(response)
+            # The multi-sim queue must release its slot before waiting for capacity.
             if attempt < 5 and (
-                response.status_code == 429
+                (response.status_code == 429 and (method, path) != ("POST", "/simulations"))
                 or (method != "POST" and response.status_code == 503 and delay)
             ):
                 delay = delay or 1
@@ -543,7 +632,7 @@ class BrainClient:
                 response.raise_for_status()
                 if not delay or method == "POST":
                     return response
-            time.sleep(delay)
+            _sleep(delay, should_cancel)
         raise TimeoutError("BRAIN polling limit exceeded")
 
     def _alpha(
@@ -595,162 +684,227 @@ class BrainClient:
         settings: Row,
         progress: Callable[[int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        *,
+        batch_size: int | None = None,
+        concurrency: int | None = None,
     ) -> list[Row]:
-        client = self._client
-        results = []
-        if isinstance(expressions, str):
-            expressions = [expressions]
+        def on_item(item: Row, done: int, total: int) -> None:
+            if item["ok"] and progress:
+                progress(done, total)
 
-        def request(method: str, url: str, **kwargs: Any) -> httpx.Response:
-            return self._request(method, url, client=client, should_cancel=should_cancel, **kwargs)
-
-        def poll(path: str) -> Row:
-            for _ in range(240):
-                result = request("GET", path).json()
-                if result.get("status") in {"ERROR", "FAIL", "CANCELLED"}:
-                    raise RuntimeError("BRAIN simulation failed")
-                if result.get("alpha") or result.get("children"):
-                    return result
-                time.sleep(1)
-            raise TimeoutError("Simulation did not finish")
-
-        for start in range(0, len(expressions), 10):
-            batch = [
-                {"type": "REGULAR", "settings": settings, "regular": expr}
-                for expr in expressions[start : start + 10]
-            ]
-            response = request("POST", "/simulations", json=batch[0] if len(batch) == 1 else batch)
-            time.sleep(_retry(response))
-            parent = poll(urljoin(str(response.url), response.headers["Location"]))
-            children = parent.get("children") or []
-            completed = [poll(f"/simulations/{child}") for child in children] or [parent]
-            for item in completed:
-                results.append(request("GET", f"/alphas/{item['alpha']}").json())
-                if progress:
-                    progress(len(results), len(expressions))
-        return results
+        items = self.simulate_batch_detailed(
+            expressions,
+            settings,
+            batch_size=batch_size,
+            concurrency=concurrency,
+            on_item=on_item,
+            should_cancel=should_cancel,
+        )
+        if any(not item["ok"] for item in items):
+            raise RuntimeError("BRAIN simulation failed")
+        return [item["raw"] for item in items]
 
     def simulate_batch_detailed(
         self,
         expressions: Sequence[str],
         settings: Row,
         *,
-        batch_size: int = 10,
+        batch_size: int | None = None,
+        concurrency: int | None = None,
         on_item: Callable[[Row, int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> list[Row]:
-        exprs = [str(e).strip() for e in expressions if str(e).strip()]
-        total = len(exprs)
-        chunk_sz = max(1, min(int(batch_size), 10))
+        return self.simulate_groups_detailed(
+            [(settings, expressions)],
+            batch_size=batch_size,
+            concurrency=concurrency,
+            on_item=on_item,
+            should_cancel=should_cancel,
+        )
+
+    def simulate_groups_detailed(
+        self,
+        groups: Sequence[tuple[Row, Sequence[str]]],
+        *,
+        batch_size: int | None = None,
+        concurrency: int | None = None,
+        on_item: Callable[[Row, int, int], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> list[Row]:
+        """Pack compatible scopes and emit results in completion order."""
+        size = int(batch_size if batch_size is not None else self._sim_batch_size)
+        chunk_sz = max(1, min(size, 10))
+        packed: dict[str, _Chunk] = {}
+        for index, (settings, expressions) in enumerate(groups):
+            if isinstance(expressions, str):
+                expressions = [expressions]
+            bucket = packed.setdefault(json.dumps(settings, sort_keys=True), _Chunk(settings, []))
+            bucket.entries.extend((index, expr) for e in expressions if (expr := str(e).strip()))
+        chunks = [
+            _Chunk(bucket.settings, bucket.entries[start : start + chunk_sz])
+            for bucket in packed.values()
+            for start in range(0, len(bucket.entries), chunk_sz)
+        ]
+        chunks.sort(key=lambda chunk: len(chunk.entries), reverse=True)
+        slots = int(concurrency if concurrency is not None else self._sim_concurrency)
+        max_slots = max(1, min(slots, 16, len(chunks)))
+        queue = _SimQueue(chunks, max_slots)
+        client = self._client
+        total = sum(len(chunk.entries) for chunk in chunks)
         results: list[Row] = []
-        completed = 0
+        emit_lock = threading.Lock()
+
+        def cancelled() -> bool:
+            return queue.abort_event.is_set() or (should_cancel is not None and should_cancel())
+
+        def emit(entry: _Entry, alpha_id: str | None, error: str | None, raw: Row) -> None:
+            index, expr = entry
+            item = {
+                "ok": error is None,
+                "expression": expr,
+                "alpha_id": alpha_id,
+                "error": error,
+                "raw": raw,
+                "group_index": index,
+            }
+            with emit_lock:
+                if queue.abort_event.is_set():
+                    raise CancelledError()
+                results.append(item)
+                if on_item:
+                    on_item(item, len(results), total)
+
+        def worker() -> None:
+            try:
+                while (chunk := queue.take(cancelled)) is not None:
+                    batch = [
+                        {"type": "REGULAR", "settings": chunk.settings, "regular": expr}
+                        for _, expr in chunk.entries
+                    ]
+                    try:
+                        response = self._request(
+                            "POST",
+                            "/simulations",
+                            client=client,
+                            should_cancel=cancelled,
+                            json=batch[0] if len(batch) == 1 else batch,
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        code = exc.response.status_code
+                        if code == 429 or (code == 503 and "Retry-After" in exc.response.headers):
+                            if chunk.attempt + 1 >= 20:
+                                raise
+                            wait = max(_retry(exc.response), min(30.0, 2.0 * 1.5**chunk.attempt))
+                            queue.on_rate_limit(chunk, wait)
+                            continue
+                        if not 400 <= code < 500:
+                            raise
+                        if len(batch) == 1:
+                            emit(chunk.entries[0], None, f"HTTP_{code}", {})
+                            retries = []
+                        else:
+                            retries = [_Chunk(chunk.settings, [entry]) for entry in chunk.entries]
+                        queue.finish(retries, clean=False)
+                    else:
+                        retries = self._finish_simulation(client, response, chunk, emit, cancelled)
+                        queue.finish(retries, clean=not retries)
+            except BaseException as exc:  # noqa: BLE001 - re-raised after all workers exit
+                # Preserve the originating failure even if a sibling sees cancellation first.
+                queue.abort(exc)
+
+        if max_slots == 1:
+            worker()
+        else:
+            with ThreadPoolExecutor(
+                max_workers=max_slots, thread_name_prefix="brain-multisim"
+            ) as pool:
+                for _ in range(max_slots):
+                    pool.submit(worker)
+        if queue.error is not None:
+            raise queue.error
+        return results
+
+    def _finish_simulation(
+        self,
+        client: httpx.Client,
+        response: httpx.Response,
+        chunk: _Chunk,
+        emit: Callable[[_Entry, str | None, str | None, Row], None],
+        cancelled: Callable[[], bool],
+    ) -> list[_Chunk]:
         failures = {"ERROR", "FAIL", "CANCELLED"}
 
-        def _emit(item: Row) -> None:
-            nonlocal completed
-            results.append(item)
-            completed += 1
-            if on_item:
-                on_item(item, completed, total)
-
-        def _error(expr: str, error: str, raw: Row) -> None:
-            _emit({"ok": False, "expression": expr, "alpha_id": None, "error": error, "raw": raw})
-
-        def _poll_sim(client, path, should_cancel) -> Row:
+        def poll(path: str) -> Row:
             for _ in range(240):
-                result = self._request("GET", path, client=client, should_cancel=should_cancel).json()
-                if (str(result.get("status")).upper() in failures | {"COMPLETE", "COMPLETED"}
-                        or result.get("alpha") or result.get("children")):
+                result = self._request("GET", path, client=client, should_cancel=cancelled).json()
+                if (
+                    str(result.get("status")).upper() in failures | {"COMPLETE", "COMPLETED"}
+                    or result.get("alpha")
+                    or result.get("children")
+                ):
                     return result
-                time.sleep(1)
+                _sleep(1, cancelled)
             raise TimeoutError("Simulation did not finish")
 
-        def _run_chunk(chunk: list[str]) -> None:
-            if should_cancel and should_cancel():
-                raise CancelledError()
-            client = self._client
-            batch = [{"type": "REGULAR", "settings": settings, "regular": expr} for expr in chunk]
-            try:
-                response = self._request(
-                    "POST", "/simulations", client=client, should_cancel=should_cancel,
-                    json=batch[0] if len(batch) == 1 else batch,
-                )
-            except (SessionExpired, CancelledError):
-                raise
-            except httpx.HTTPStatusError as exc:
-                code = exc.response.status_code
-                if not 400 <= code < 500:
-                    raise
-                if len(chunk) == 1:
-                    _error(chunk[0], f"HTTP_{code}", {})
-                else:
-                    for expr in chunk:
-                        _run_chunk([expr])
-                return
-
-            if delay := _retry(response):
-                time.sleep(delay)
-            location = response.headers.get("Location")
-            if not location:
-                for expr in chunk:
-                    _error(expr, "MISSING_LOCATION", {})
-                return
-            parent = _poll_sim(client, urljoin(str(response.url), location), should_cancel)
-            children = parent.get("children") or []
-            ok = []
-            failed = []
-            cancelled = []
-            for index, expr in enumerate(chunk):
-                if index < len(children):
-                    child = str(children[index])
-                    path = child if child.startswith("/") else f"/simulations/{child}"
-                    sim_res = _poll_sim(client, path, should_cancel)
-                elif not children and (index == 0 or not parent.get("alpha")):
-                    sim_res = parent
-                else:
-                    failed.append((expr, "MISSING_CHILD", {}))
-                    continue
-                status = str(sim_res.get("status") or "").upper()
-                alpha_id = sim_res.get("alpha")
-                if status not in failures and alpha_id:
-                    ok.append((expr, str(alpha_id)))
-                elif status == "CANCELLED":
-                    cancelled.append((expr, sim_res))
-                else:
-                    failed.append((expr, str(sim_res.get("message") or status or "SIM_ERROR"), sim_res))
-
-            for expr, alpha_id in ok:
-                raw = self._request(
-                    "GET", f"/alphas/{quote(alpha_id, safe='')}",
-                    client=client, should_cancel=should_cancel,
-                ).json()
-                _emit({"ok": True, "expression": expr, "alpha_id": alpha_id,
-                       "error": None, "raw": raw})
-            for expr, error, sim_res in failed:
-                _error(expr, error, sim_res)
-
-            if not cancelled:
-                return
-            if len(chunk) == 1 or (should_cancel and should_cancel()):
-                for expr, sim_res in cancelled:
-                    _error(expr, str(sim_res.get("message") or "CANCELLED"), sim_res)
-                return
-
-            # BRAIN can cancel every sibling of one invalid expression.
-            retry = [expr for expr, _ in cancelled]
-            if failed:
-                _run_chunk(retry)
-            elif len(retry) > 1:
-                mid = len(retry) // 2
-                _run_chunk(retry[:mid])
-                _run_chunk(retry[mid:])
+        _sleep(_retry(response), cancelled)
+        location = response.headers.get("Location")
+        if not location:
+            for entry in chunk.entries:
+                emit(entry, None, "MISSING_LOCATION", {})
+            return []
+        parent = poll(urljoin(str(response.url), location))
+        children = parent.get("children") or []
+        ok = []
+        failed = []
+        siblings = []
+        for index, entry in enumerate(chunk.entries):
+            if index < len(children):
+                child = str(children[index])
+                sim_res = poll(child if child.startswith("/") else f"/simulations/{child}")
+            elif not children and (index == 0 or not parent.get("alpha")):
+                sim_res = parent
             else:
-                expr, sim_res = cancelled[0]
-                _error(expr, "CANCELLED", sim_res)
+                failed.append((entry, "MISSING_CHILD", {}))
+                continue
+            status = str(sim_res.get("status") or "").upper()
+            alpha_id = sim_res.get("alpha")
+            if status not in failures and alpha_id:
+                ok.append((entry, str(alpha_id)))
+            elif status == "CANCELLED":
+                siblings.append((entry, sim_res))
+            else:
+                failed.append(
+                    (entry, str(sim_res.get("message") or status or "SIM_ERROR"), sim_res)
+                )
 
-        for start in range(0, total, chunk_sz):
-            _run_chunk(exprs[start : start + chunk_sz])
-        return results
+        for entry, alpha_id in ok:
+            raw = self._request(
+                "GET",
+                f"/alphas/{quote(alpha_id, safe='')}",
+                client=client,
+                should_cancel=cancelled,
+            ).json()
+            emit(entry, alpha_id, None, raw)
+        for entry, error, sim_res in failed:
+            emit(entry, None, error, sim_res)
+
+        if not siblings:
+            return []
+        if len(chunk.entries) == 1 or cancelled():
+            for entry, sim_res in siblings:
+                emit(entry, None, str(sim_res.get("message") or "CANCELLED"), sim_res)
+            return []
+
+        # BRAIN can cancel every sibling of one invalid expression.
+        retry = [entry for entry, _ in siblings]
+        if failed:
+            return [_Chunk(chunk.settings, retry)]
+        if len(retry) > 1:
+            mid = len(retry) // 2
+            return [_Chunk(chunk.settings, retry[:mid]), _Chunk(chunk.settings, retry[mid:])]
+        entry, sim_res = siblings[0]
+        emit(entry, None, "CANCELLED", sim_res)
+        return []
 
     def list_user_alphas(
         self,

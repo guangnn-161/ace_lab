@@ -8,6 +8,7 @@ import threading
 from typing import Any
 
 from ..db.repository import LabRepository, Row, new_id, utc_now
+from .skills import MASTER_REGULAR_DISPATCH
 
 LOG = logging.getLogger(__name__)
 
@@ -278,6 +279,7 @@ class MissionService:
         objective = (mission.get("objective") or "").strip() or bp.get("summary") or mission["title"]
         ds_text = ", ".join(datasets) if datasets else "AI Auto-Discover from local catalog"
         fld_text = ", ".join(fields) if fields else "AI Auto-Discover from local catalog"
+        dispatch = MASTER_REGULAR_DISPATCH + "\n" if mission["target_view"] == "master" else ""
 
         return (
             f"[AI Mission Launch — {mission['title']}]\n"
@@ -292,6 +294,7 @@ class MissionService:
             f"- Pinned Fields: {fld_text}\n"
             f"- Max Sim Budget (send_cap): {mission['send_cap']}\n"
             f"- Required Playbooks: {playbooks or 'none'}\n"
+            f"{dispatch}"
             f"- Objective: {objective}\n\n"
             "[Autonomy & Safety Contract — 0-Spend Auto · Human Gate on Final Submission]\n"
             "1. Execute ALL 0-spend steps autonomously without pausing:\n"

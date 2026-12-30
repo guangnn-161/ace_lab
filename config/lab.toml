@@ -3,3 +3,5 @@ port = 8788
 katyusha_url = "http://127.0.0.1:8766"
 watch_tick_seconds = 0
 acp_timeout = 600
+sim_batch_size = 10
+sim_concurrency = 10

@@ -64,6 +64,8 @@ class Settings:
     webview_rpc_url: str | None = None
     webview_rpc_token: str | None = field(default=None, repr=False)
     master_bridge_secret: str | None = field(default=None, repr=False)
+    sim_batch_size: int = 10
+    sim_concurrency: int = 10
 
     def __post_init__(self) -> None:
         if self.webview_rpc_url is not None:
@@ -83,6 +85,10 @@ class Settings:
             raise ValueError("Invalid watch tick interval")
         if not math.isfinite(self.acp_timeout) or not 1 <= self.acp_timeout <= 3600:
             raise ValueError("Invalid ACP timeout")
+        if not 1 <= self.sim_batch_size <= 10:
+            raise ValueError("sim_batch_size must be between 1 and 10")
+        if not 1 <= self.sim_concurrency <= 16:
+            raise ValueError("sim_concurrency must be between 1 and 16")
 
     @property
     def db_path(self) -> Path:
@@ -114,4 +120,6 @@ class Settings:
             ),
             watch_tick_seconds=float(option("watch_tick_seconds")),
             acp_timeout=float(option("acp_timeout")),
+            sim_batch_size=int(option("sim_batch_size")),
+            sim_concurrency=int(option("sim_concurrency")),
         )
