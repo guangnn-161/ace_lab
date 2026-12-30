@@ -46,6 +46,88 @@ def _extract_checks(row: dict[str, Any]) -> list[dict[str, Any]]:
     return [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
 
 
+def extract_check_summary(checks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize BRAIN submission checks without changing the raw evidence."""
+
+    def number(value: Any) -> float | None:
+        return _finite(value) if isinstance(value, (int, float)) else None
+
+    def entries(value: Any) -> list[dict[str, Any]]:
+        return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+    counts = dict.fromkeys(("FAIL", "ERROR", "PENDING", "WARNING", "PASS"), 0)
+    themes = {}
+    pyramids = []
+    multipliers = []
+    correlations: dict[str, float | None] = {"SELF_CORRELATION": None, "PROD_CORRELATION": None}
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        result = str(check.get("result") or "").upper()
+        name = str(check.get("name") or "")
+        if result in counts:
+            counts[result] += 1
+        if name in correlations and result in _TERMINAL:
+            value = number(check.get("value"))
+            if value is not None and -1 <= value <= 1:
+                correlations[name] = value
+        if result != "PASS":
+            continue
+        if name == "MATCHES_THEMES":
+            multiplier = number(check.get("multiplier"))
+            for theme in entries(check.get("themes")):
+                value = number(theme.get("multiplier"))
+                if multiplier is None and value is not None and value > 0:
+                    multipliers.append(value)
+                key = theme.get("id") or theme.get("name")
+                if key:
+                    themes.setdefault(
+                        str(key),
+                        {"id": theme.get("id"), "name": theme.get("name"), "multiplier": value},
+                    )
+            if multiplier is not None and multiplier > 0:
+                multipliers.append(multiplier)
+        elif name == "MATCHES_PYRAMID":
+            pyramids.extend(
+                {"name": p.get("name"), "multiplier": number(p.get("multiplier"))}
+                for p in entries(check.get("pyramids"))
+            )
+    return {
+        **{f"n_{result.lower()}": count for result, count in counts.items()},
+        "theme_multiplier": max(multipliers, default=None),
+        "themes": list(themes.values()),
+        "pyramids": pyramids,
+        "check_self_corr": correlations["SELF_CORRELATION"],
+        "check_prod_corr": correlations["PROD_CORRELATION"],
+    }
+
+
+def _check_telemetry(
+    checks: list[dict[str, Any]],
+    cs: dict[str, Any],
+    self_val: float | None,
+    prod_val: float | None,
+    threshold: float,
+) -> dict[str, Any]:
+    all_checks_pass = (
+        bool(checks)
+        and cs["n_fail"] == cs["n_error"] == cs["n_pending"] == 0
+        and self_val is not None
+        and abs(self_val) < threshold
+        and prod_val is not None
+        and abs(prod_val) < threshold
+    )
+    return {
+        "theme_multiplier": cs["theme_multiplier"],
+        "themes": cs["themes"],
+        "pyramids": cs["pyramids"],
+        "n_fail": cs["n_fail"],
+        "n_error": cs["n_error"],
+        "n_pending": cs["n_pending"],
+        "all_checks_pass": all_checks_pass,
+    }
+
+
 def _extract_metric(row: dict[str, Any], name: str) -> float | None:
     is_block = row.get("is") or row.get("inSample") or {}
     return _finite(is_block.get(name)) if isinstance(is_block, dict) else None
@@ -58,7 +140,9 @@ def _corr_focus(payload: dict[str, Any], min_key: str, max_key: str, negative: b
     schema = payload.get("schema") if isinstance(payload.get("schema"), dict) else {}
     props = schema.get("properties") if isinstance(schema.get("properties"), list) else []
     lo = _finite(payload.get(min_key) or payload.get("min"))
-    hi = _finite(payload.get(max_key) or payload.get("max"))
+    hi = _finite(payload.get(max_key))
+    if hi is None:
+        hi = _finite(payload.get("max"))
     if records and props:
         names = [p.get("name", "") for p in props if isinstance(p, dict)]
         corr_idx = next((i for i, n in enumerate(names) if "corr" in n.lower()), None)
@@ -468,10 +552,12 @@ class SimulationService:
                 if isinstance(checks_raw, dict) and isinstance(checks_raw.get("is"), dict)
                 else checks_raw.get("checks") or []
             )
-            if not isinstance(checks, list):
-                checks = []
+            checks = [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
             pp_val = _pp_corr_from_checks(checks)
-            n_fail = sum(1 for c in checks if isinstance(c, dict) and str(c.get("result") or "").upper() == "FAIL")
+            cs = extract_check_summary(checks)
+            self_val = self_d["focus"] if self_d["focus"] is not None else cs["check_self_corr"]
+            prod_val = prod_d["focus"] if prod_d["focus"] is not None else cs["check_prod_corr"]
+            telemetry = _check_telemetry(checks, cs, self_val, prod_val, threshold)
             with self.db.connect() as conn:
                 cond = "alpha_id = ? AND alpha_owner = ?" if owner else "alpha_id = ?"
                 args: tuple[Any, ...] = (aid, owner) if owner else (aid,)
@@ -488,15 +574,17 @@ class SimulationService:
                         self=self_d,
                         production=prod_d,
                         submission_tests=checks,
+                        check_summary=cs,
+                        **telemetry,
                     )
                     conn.execute(
                         "UPDATE sim_results SET self_corr=?, prod_corr=?, powerpool_corr=?, "
                         "tests_failed=?, evidence_json=? WHERE id=?",
                         (
-                            self_d["focus"] if self_d["focus"] is not None else row[2],
-                            prod_d["focus"] if prod_d["focus"] is not None else row[3],
+                            self_val if self_val is not None else row[2],
+                            prod_val if prod_val is not None else row[3],
                             pp_val if pp_val is not None else row[4],
-                            n_fail,
+                            cs["n_fail"],
                             json.dumps(ev),
                             row[0],
                         ),
@@ -508,7 +596,15 @@ class SimulationService:
                     raise
                 except Exception as exc:  # noqa: BLE001
                     logging.getLogger(__name__).debug("PnL refresh failed for %s: %s", aid, exc)
-            out.append({"alpha_id": aid, "self": self_d, "production": prod_d, "submission_tests": checks})
+            out.append({
+                "alpha_id": aid,
+                "self": self_d,
+                "production": prod_d,
+                "submission_tests": checks,
+                "self_corr": self_val,
+                "prod_corr": prod_val,
+                **telemetry,
+            })
             if progress:
                 progress(done=idx + 1, total=len(ids), message=f"evidence {idx + 1}/{len(ids)} · {aid}")
         return {"results": out, "count": len(out), "threshold": threshold}

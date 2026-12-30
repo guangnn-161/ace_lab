@@ -624,21 +624,22 @@ class RankingsService:
         }
 
     def alpha_dossier(self, alpha_id: str, owner: str | None = None) -> dict[str, Any]:
+        from .simulate import _check_telemetry, extract_check_summary
+
         rows = self._load_rows(owner, alpha_id=alpha_id)
         if not rows:
             raise KeyError(alpha_id)
         row = rows[0]
         evidence, cache, pnl, points = _cached_evidence(row.pop("evidence_json", None))
         tests_raw = evidence.get("submission_tests")
-        tests = (
-            [
-                {k: _scalar(t.get(k)) for k in ("name", "result", "limit", "value")}
-                for t in tests_raw
-                if isinstance(t, dict)
-            ]
-            if isinstance(tests_raw, list)
-            else []
+        checks = (
+            [t for t in tests_raw if isinstance(t, dict)] if isinstance(tests_raw, list) else []
         )
+        cs = extract_check_summary(checks)
+        tests = [
+            {k: _scalar(t.get(k)) for k in ("name", "result", "limit", "value")}
+            for t in checks
+        ]
         counts = dict.fromkeys(("PASS", "FAIL", "WARNING", "PENDING", "OTHER"), 0)
         for t in tests:
             status = str(t.get("result") or "").strip().upper()
@@ -663,6 +664,7 @@ class RankingsService:
             "passed_gate": bool(row.get("passed_gate")),
             "submission_tests": tests,
             "test_counts": counts,
+            **_check_telemetry(checks, cs, row["self_corr"], row["prod_corr"], REGULAR_MAX_CORR),
             "yearly": yearly,
             "pnl_cache_available": bool(points),
             "pnl_points_count": len(points),
