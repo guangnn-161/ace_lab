@@ -296,6 +296,47 @@ def test_optional_backfill(lab, strategy):
         assert any(isinstance(n.args[0], FieldNode) for n in fills)
 
 
+def test_composite_rotates_sizes_and_backfill_across_datasets(lab):
+    q, mr, _ = lab
+    extra = [f"ds_{i}" for i in range(12)]
+    with q.db.connect() as conn:
+        for ds in extra:
+            fields = [f"{ds}_f{k}" for k in range(5)]
+            conn.executemany(
+                "INSERT INTO catalog_field_concepts(field_id,dataset_id,type) VALUES (?,?,'MATRIX')",
+                [(f, ds) for f in fields],
+            )
+            conn.executemany(
+                """
+                INSERT INTO catalog_field_availability(field_id,instrument,region,delay,universe,coverage)
+                VALUES (?,'EQUITY','USA',1,'TOP3000',.9)
+                """,
+                [(f,) for f in fields],
+            )
+    rid = mr.create_run("multi_ds_rot", {})["id"]
+    spec = {
+        "strategy": "composite",
+        "dataset_ids": extra,
+        "count": 12,
+        "max_ops": 24,
+        "min_fields": 2,
+        "max_fields": 4,
+        "use_backfill": True,
+        "underutilized_only": False,
+        "seed": 11,
+    }
+    result = mr.feed(rid, {"preview": True, "spec": spec})
+    nodes = [ast_from_dict(row["ast"]) for row in result["items"]]
+    assert len(nodes) == 12
+    assert {len(n.args) for n in nodes} == {2, 3, 4}
+    fills = [n.args[1].value for n in _time_nodes(result) if n.op == "ts_backfill"]
+    assert set(fills) == {22, 44, 63}
+    starts = {
+        next(n.name for n in walk(node) if isinstance(n, FieldNode)).split("_")[-1] for node in nodes
+    }
+    assert len(starts) >= 3
+
+
 def test_defaults_and_filters(lab):
     q, mr, fake = lab
     rid = mr.create_run("r", {})["id"]

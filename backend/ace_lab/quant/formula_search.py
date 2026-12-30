@@ -327,10 +327,11 @@ class VNS:
             yield from _edits(node, edit)
 
 
-def _field_subsets(signals, size):
+def _field_subsets(signals, size, *, start_offset=0):
     # Rotate each set of offsets around the dataset before changing the spacing.
     for offsets in combinations(range(1, len(signals)), size - 1):
-        for start in range(len(signals)):
+        for step in range(len(signals)):
+            start = (start_offset + step) % len(signals)
             yield tuple(signals[(start + k) % len(signals)] for k in (0, *offsets))
 
 
@@ -344,7 +345,9 @@ def _seeds(strategy, fields, spec, usage, rng):
     reductions = Counter()
     op_start = rng.randrange(len(ops)) if ops else 0
     window_start = rng.randrange(len(spec.windows))
+    backfill_start = rng.randrange(len(BACKFILL_WINDOWS))
     sign_start = rng.randrange(16)
+    field_start = rng.randrange(len(signals))
 
     def signal(f, i):
         if f.unit == "VECTOR":
@@ -353,7 +356,9 @@ def _seeds(strategy, fields, spec, usage, rng):
         else:
             x = f
         return (
-            _time("ts_backfill", x, BACKFILL_WINDOWS[i % len(BACKFILL_WINDOWS)]) if backfill else x
+            _time("ts_backfill", x, BACKFILL_WINDOWS[(backfill_start + i) % len(BACKFILL_WINDOWS)])
+            if backfill
+            else x
         )
 
     def timed(f, i, op_index, window_index):
@@ -418,8 +423,13 @@ def _seeds(strategy, fields, spec, usage, rng):
         sizes = tuple(n for n in sizes if n <= len(signals))
         if not sizes:
             return
+        if strategy == "composite" and len(sizes) > 1:
+            size_start = rng.randrange(len(sizes))
+            sizes = sizes[size_start:] + sizes[:size_start]
         for i, (w, op) in enumerate(product(range(len(spec.windows)), range(len(ops)))):
-            subsets = _interleave(_field_subsets(signals, n) for n in sizes)
+            subsets = _interleave(
+                _field_subsets(signals, n, start_offset=field_start) for n in sizes
+            )
             for j, subset in enumerate(subsets):
                 legs = [
                     _rank(timed(f, i + j + k, op + j + k, w + op + j + k))
