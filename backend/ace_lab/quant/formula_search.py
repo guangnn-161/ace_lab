@@ -6,10 +6,17 @@ import json
 import random
 from collections import Counter, defaultdict
 from dataclasses import InitVar, dataclass, replace
-from itertools import chain, islice, product
+from decimal import Decimal
+from itertools import combinations, islice, product
 
 from . import fastexpr
-from .evolution import MapElitesArchive, ThompsonBandit, TPEConfigurator, rescue_tuner
+from .evolution import (
+    TURNOVER_THRESHOLD,
+    MapElitesArchive,
+    ThompsonBandit,
+    TPEConfigurator,
+    rescue_tuner,
+)
 from .trial_ledger import canonical_settings_hash, scope_settings
 from .typed_ast import (
     REDUCERS,
@@ -33,16 +40,26 @@ from .typed_ast import (
     walk,
 )
 
-WINDOWS = (5, 10, 22, 44, 66, 88, 126, 176)
+WINDOWS = (22, 44, 66, 88, 126, 176)
+BACKFILL_WINDOWS = (22, 44, 63)
 TIME_OPS = (
+    "ts_arg_min",
+    "ts_arg_max",
     "ts_mean",
-    "ts_av_diff",
-    "ts_zscore",
     "ts_decay_linear",
+    "ts_zscore",
     "ts_delta",
+    "ts_median",
     "ts_scale",
+    "ts_av_diff",
     "ts_rank",
 )
+WINDOW_ARGS = {
+    op: (i, name)
+    for op, signature in fastexpr.SIGNATURES.items()
+    for i, param in enumerate(signature.split(","))
+    if (name := param.split("=")[0].strip()) in ("d", "lookback")
+}
 SEEDS = ("forge", "ortho_inner_rank", "composite", "group_neutral")
 EVOLVE = ("path_relink", "vns", "tpe_tune", "rescue_tuner")
 
@@ -71,6 +88,7 @@ class FormulaSpec:
     settings_space: dict | None = None
     evolve_from_run: bool = True
     seed: int | None = None
+    use_backfill: bool = False
 
     def __post_init__(self, max_new_trials):
         count = max_new_trials if max_new_trials is not None else self.count
@@ -103,7 +121,12 @@ class FormulaSpec:
             raise ValueError("Invalid formula constraints")
         if any(
             type(x) is not bool
-            for x in (self.single_dataset, self.underutilized_only, self.evolve_from_run)
+            for x in (
+                self.single_dataset,
+                self.underutilized_only,
+                self.evolve_from_run,
+                self.use_backfill,
+            )
         ):
             raise ValueError("Expected boolean switches")
         if self.seed is not None and type(self.seed) is not int:
@@ -156,6 +179,46 @@ def _rank(x):
     return OpNode("rank", (x,))
 
 
+def _change_window(node, choose):
+    if not isinstance(node, OpNode) or node.op not in WINDOW_ARGS:
+        return node
+    index, name = WINDOW_ARGS[node.op]
+    positional = index < len(node.args)
+    value = node.args[index] if positional else dict(node.kwargs).get(name)
+    if value is None:
+        return node
+    current = Decimal(str(value.value))
+    window = choose(current)
+    if window == current:
+        return node
+    if positional:
+        return replace(node, args=node.args[:index] + (ConstNode(window),) + node.args[index + 1 :])
+    return replace(
+        node, kwargs=tuple((k, ConstNode(window) if k == name else v) for k, v in node.kwargs)
+    )
+
+
+def _fit_windows(node, windows):
+    def closest(current):
+        return current if current in windows else min(windows, key=lambda w: abs(w - current))
+
+    def fit(n):
+        if isinstance(n, BinaryNode):
+            return replace(n, left=fit(n.left), right=fit(n.right))
+        if isinstance(n, UnaryNegNode):
+            return replace(n, child=fit(n.child))
+        if isinstance(n, OpNode):
+            return _change_window(
+                replace(
+                    n, args=tuple(map(fit, n.args)), kwargs=tuple((k, fit(v)) for k, v in n.kwargs)
+                ),
+                closest,
+            )
+        return n
+
+    return fit(node)
+
+
 def _edits(node, edit):
     """Change exactly one subtree and recheck its enclosing contracts."""
     yield from edit(node)
@@ -177,13 +240,40 @@ def _edits(node, edit):
                 continue
 
 
+def _window_moves(node, windows, *, longer_only=False):
+    def edit(n):
+        for w in windows:
+            candidate = _change_window(
+                n, lambda current, w=w: current if longer_only and w <= current else w
+            )
+            if candidate is not n:
+                yield candidate
+
+    yield from _edits(node, edit)
+
+
+def _smooth(node, windows):
+    longest_first = sorted(windows, reverse=True)
+    for op in ("ts_decay_linear", "ts_mean"):
+        yield _time(op, node, longest_first[0])
+    yield from _window_moves(node, longest_first, longer_only=True)
+
+
 class ASTPathRelinker:
+    def __init__(self, windows=WINDOWS):
+        self.windows = windows
+
     def relink(self, left, right=None):
+        left = _fit_windows(left, self.windows)
+        right = _fit_windows(right, self.windows) if right is not None else None
+
         def bridge(node):
             if isinstance(node, OpNode) and node.op == "ts_backfill" and node.args:
                 yield node.args[0]
-                for op in ("ts_zscore", "ts_av_diff", "ts_scale", "ts_delta"):
-                    yield _time(op, node.args[0], 66)
+                for w, op in product(
+                    self.windows, ("ts_zscore", "ts_av_diff", "ts_scale", "ts_delta")
+                ):
+                    yield _time(op, node.args[0], w)
 
         for parent in (left, right):
             if parent is not None:
@@ -208,15 +298,17 @@ class VNS:
         self.windows = windows
 
     def neighbors(self, node, fields=(), *, turnover=0, sharpe=0):
-        def windows(n):
-            if isinstance(n, OpNode) and n.op in (*TIME_OPS, "ts_backfill") and len(n.args) == 2:
-                for w in self.windows:
-                    if ConstNode(w) != n.args[1]:
-                        yield replace(n, args=(n.args[0], ConstNode(w)))
+        node = _fit_windows(node, self.windows)
 
         def operators(n):
-            if isinstance(n, OpNode) and n.op in (*TIME_OPS, *REDUCERS) and not n.kwargs:
-                for op in REDUCERS if n.op in REDUCERS else TIME_OPS:
+            if isinstance(n, OpNode) and not n.kwargs:
+                if n.op in REDUCERS:
+                    pool = REDUCERS
+                elif n.op in TIME_OPS and len(n.args) == 2:
+                    pool = TIME_OPS
+                else:
+                    return
+                for op in pool:
                     if n.op != op:
                         yield replace(n, op=op)
 
@@ -224,43 +316,70 @@ class VNS:
             if isinstance(n, FieldNode):
                 yield from (f for f in fields if f != n and f.unit == n.unit)
 
-        for edit in (windows, operators, terms):
-            yield from _edits(node, edit)
+        if turnover > TURNOVER_THRESHOLD:
+            yield from _smooth(node, self.windows)
         if turnover > 0.20:
-            yield _time("ts_decay_linear", node, self.windows[0])
             yield OpNode("hump", (node,))
         if sharpe <= -1.2:
             yield UnaryNegNode(node)
+        yield from _window_moves(node, self.windows)
+        for edit in (operators, terms):
+            yield from _edits(node, edit)
 
 
-def _seeds(strategy, fields, spec, usage):
+def _field_subsets(signals, size):
+    # Rotate each set of offsets around the dataset before changing the spacing.
+    for offsets in combinations(range(1, len(signals)), size - 1):
+        for start in range(len(signals)):
+            yield tuple(signals[(start + k) % len(signals)] for k in (0, *offsets))
+
+
+def _seeds(strategy, fields, spec, usage, rng):
     ops = sorted(filter(spec.allows, TIME_OPS), key=lambda op: usage[op])
-    reducers = sorted(filter(spec.allows, REDUCERS), key=lambda op: usage[op])
+    reducers = tuple(filter(spec.allows, REDUCERS))
     signals = [f for f in fields if f.unit == "MATRIX" or (f.unit == "VECTOR" and reducers)]
     if not signals:
         return
+    backfill = spec.use_backfill and strategy != "ortho_inner_rank" and spec.allows("ts_backfill")
+    reductions = Counter()
+    op_start = rng.randrange(len(ops)) if ops else 0
+    window_start = rng.randrange(len(spec.windows))
+    sign_start = rng.randrange(16)
 
     def signal(f, i):
-        return matrix(f, reducers[i % len(reducers)] if reducers else "vec_avg")
+        if f.unit == "VECTOR":
+            x = matrix(f, reducers[reductions[f] % len(reducers)])
+            reductions[f] += 1
+        else:
+            x = f
+        return (
+            _time("ts_backfill", x, BACKFILL_WINDOWS[i % len(BACKFILL_WINDOWS)]) if backfill else x
+        )
+
+    def timed(f, i, op_index, window_index):
+        op = ops[(op_start + op_index) % len(ops)]
+        w = spec.windows[(window_start + window_index) % len(spec.windows)]
+        return _time(op, signal(f, i), w)
 
     if strategy == "forge":
         if spec.min_fields > 1:
             return
-        for offset in range(0, len(signals), spec.pack_multiple):
-            for f in signals[offset : offset + spec.pack_multiple]:
-                yield _rank(signal(f, 0))
+        signs = (1, -1) if spec.allows("-") else (1,)
+        for j, f in enumerate(signals):
+            yield _rank(signal(f, j))
             if ops:
-                for j, f in enumerate(signals[offset : offset + spec.pack_multiple], offset):
-                    yield _time(ops[j % len(ops)], signal(f, j), spec.windows[0])
+                x = timed(f, j, j, j)
+                yield UnaryNegNode(x) if signs[(sign_start + j) % len(signs)] < 0 else x
         for i in range(1, len(reducers)):
             for f in signals:
                 if f.unit == "VECTOR":
                     yield _rank(signal(f, i))
-        for i, (w, op) in enumerate(product(spec.windows, ops)):
+        for i, (w, op) in enumerate(product(range(len(spec.windows)), range(len(ops)))):
             for j, f in enumerate(signals):
-                x = _time(op, signal(f, i + j), w)
-                if w != spec.windows[0] or op != ops[j % len(ops)]:
-                    yield x
+                x = timed(f, i + j, op + j, w + op + j)
+                for k, sign in enumerate(signs):
+                    if i or k != (sign_start + j) % len(signs):
+                        yield UnaryNegNode(x) if sign < 0 else x
                 yield _rank(x)
     elif strategy == "group_neutral":
         keys = [f for f in fields if f.unit == "GROUP" or is_size(f.name)]
@@ -270,47 +389,56 @@ def _seeds(strategy, fields, spec, usage):
             if g not in spec.exclude_field_ids
         ]
         for i, w in enumerate(spec.windows):
-            for key, op, f in product(keys, ("group_rank", "group_zscore"), signals):
+            for j, (key, op, f) in enumerate(
+                product(keys, ("group_rank", "group_zscore"), signals)
+            ):
                 if f == key or (key.unit == "VECTOR" and not reducers):
                     continue
+                group_window = BACKFILL_WINDOWS[(i + j) % len(BACKFILL_WINDOWS)] if backfill else w
                 group = (
-                    group_key(key, w, reducers[0] if reducers else "vec_avg")
+                    group_key(key, group_window, reducers[0] if reducers else "vec_avg")
                     if key.dataset_id
                     else key
                 )
-                x = signal(f, i)
+                x = signal(f, i + j)
                 if i == 0 or is_size(key.name):
                     yield OpNode(op, (x, group))
                 if ops:
                     yield OpNode(op, (_time(ops[i % len(ops)], x, w), group))
-    elif strategy == "ortho_inner_rank" and len(signals) >= 2 and spec.max_ops >= 5:
-        pairs = [(66, 44), (176, 44), (10, 22), (88, 44), (66, 66), (44, 44)]
-        pairs = [p for p in pairs if set(p) <= set(spec.windows)]
-        if not ops or not spec.allows("rank") or not any(map(spec.allows, ("+", "-"))):
+    elif ops and spec.allows("rank"):
+        if strategy == "ortho_inner_rank":
+            sizes = (2,) if spec.min_fields <= 2 <= spec.max_fields and spec.max_ops >= 5 else ()
+            signs = tuple(filter(spec.allows, ("+", "-")))
+            if not signs:
+                return
+        else:
+            sizes = range(
+                max(2, spec.min_fields), min(4, spec.max_fields, (spec.max_ops - 1) // 3) + 1
+            )
+        sizes = tuple(n for n in sizes if n <= len(signals))
+        if not sizes:
             return
-        for k in range(len(ops) ** 2):
-            rest = (p for p in product(spec.windows, repeat=2) if p not in pairs)
-            for i, (w1, w2) in enumerate(chain(pairs, rest)):
-                for j, f in enumerate(signals):
-                    a = ops[(i + j + k // len(ops)) % len(ops)]
-                    b = ops[(i + j + k + 1) % len(ops)]
-                    g = signals[(j + 1 + k % (len(signals) - 1)) % len(signals)]
-                    x, y = signal(f, i), signal(g, i + 1)
-                    for sign in ("+", "-"):
-                        yield BinaryNode(sign, _rank(_time(a, x, w1)), _rank(_time(b, y, w2)))
-    elif strategy == "composite" and spec.max_ops >= 9 and ops:
-        for i, w in enumerate(spec.windows):
-            for n in range(max(2, spec.min_fields), min(4, spec.max_fields, len(signals)) + 1):
-                for j in range(len(signals)):
-                    for signs in product((1, -1), repeat=n):
-                        terms = []
-                        for k, sign in enumerate(signs):
-                            x = signal(signals[(j + k) % len(signals)], i + k)
-                            ranked = _rank(_time(ops[(i + k) % len(ops)], x, w))
-                            centered = OpNode("subtract", (ranked, ConstNode(0.5)))
-                            weight = ConstNode(1) if sign == 1 else UnaryNegNode(ConstNode(1))
-                            terms.append(BinaryNode("*", weight, centered))
-                        yield OpNode("add", tuple(terms), (("filter", ConstNode(True)),))
+        for i, (w, op) in enumerate(product(range(len(spec.windows)), range(len(ops)))):
+            subsets = _interleave(_field_subsets(signals, n) for n in sizes)
+            for j, subset in enumerate(subsets):
+                legs = [
+                    _rank(timed(f, i + j + k, op + j + k, w + op + j + k))
+                    for k, f in enumerate(subset)
+                ]
+                mask = sign_start + i + j
+                if strategy == "ortho_inner_rank":
+                    sign = signs[mask % len(signs)]
+                    if sign == "-" and (mask // len(signs)) % 2:
+                        legs.reverse()
+                    yield BinaryNode(sign, *legs)
+                else:
+                    terms = []
+                    for k, leg in enumerate(legs):
+                        centered = OpNode("subtract", (leg, ConstNode(0.5)))
+                        if spec.allows("-") and mask & (1 << k):
+                            centered = UnaryNegNode(centered)
+                        terms.append(centered)
+                    yield OpNode("add", tuple(terms), (("filter", ConstNode(True)),))
 
 
 def _interleave(streams, pack=1):
@@ -449,10 +577,10 @@ class FormulaSearch:
                 )
         return parents
 
-    def _evolve(self, strategy, parents, groups, settings):
+    def _evolve(self, strategy, parents, groups, settings, evidence):
         if strategy == "path_relink":
             archive = MapElitesArchive()
-            relinker = ASTPathRelinker()
+            relinker = ASTPathRelinker(self.spec.windows)
             for p in parents:
                 archive.add(p)
             for region, ds in archive.grids:
@@ -475,23 +603,33 @@ class FormulaSearch:
         else:
             tuner = TPEConfigurator(self.spec.settings_space)
             targets = rescue_tuner(parents) if strategy == "rescue_tuner" else parents
-            for option in tuner.rank(parents):
-                for p in targets:
-                    node = p["node"]
+            targets = [(p, _fit_windows(p["node"], self.spec.windows)) for p in targets]
+            for option in tuner.rank(evidence):
+                effective = {**settings, **dict(zip(tuner.keys, option))}
+                for p, node in targets:
                     if strategy == "rescue_tuner" and p["sharpe"] <= -1.2:
                         node = UnaryNegNode(node)
-                    yield node, {**settings, **dict(zip(tuner.keys, option))}
+                    if strategy == "rescue_tuner" and (p.get("turnover") or 0) > TURNOVER_THRESHOLD:
+                        for smoothed in _smooth(node, self.spec.windows):
+                            yield smoothed, effective
+                    yield node, effective
 
     def _stream(self, strategy, scope, groups, parents):
         settings = scope_settings(scope)
         spec = self.spec
         if strategy in SEEDS:
             nodes = _interleave(
-                _seeds(strategy, fields, spec, self.usage) for fields in groups.values()
+                _seeds(strategy, fields, spec, self.usage, self.rng) for fields in groups.values()
             )
             stream = ((n, settings) for n in nodes)
         else:
-            stream = self._evolve(strategy, parents, groups, settings)
+            by_dataset = defaultdict(list)
+            for parent in parents:
+                by_dataset[parent["dataset_id"]].append(parent)
+            stream = _interleave(
+                self._evolve(strategy, rows, groups, settings, parents)
+                for rows in by_dataset.values()
+            )
         if spec.settings_space and strategy not in ("tpe_tune", "rescue_tuner"):
             tuner = TPEConfigurator(spec.settings_space)
             options = [{**settings, **dict(zip(tuner.keys, opt))} for opt in tuner.rank(parents)]
@@ -534,17 +672,13 @@ class FormulaSearch:
                 "settings": effective,
             }
 
-    def _scope(self, scope):
-        groups = self._fields(scope)
-        if not groups:
-            return
-        parents = self._parents(scope, groups)
+    def _scope(self, scope, groups, parents):
         strategy = self.spec.strategy
         if strategy in ("auto", "evolution"):
             arms = list(SEEDS if not parents or strategy == "auto" else ())
             if parents:
                 arms.extend(EVOLVE)
-            if self.spec.max_ops < 9 and "composite" in arms:
+            if self.spec.max_ops < 7 and "composite" in arms:
                 arms.remove("composite")
         else:
             arms = [strategy]
@@ -558,8 +692,25 @@ class FormulaSearch:
 
     def generate(self, scopes):
         count = self.spec.count
-        streams = _interleave((self._scope(s) for s in scopes), self.spec.pack_multiple)
+        contexts = []
+        datasets = set()
+        for scope in scopes:
+            groups = self._fields(scope)
+            if not groups:
+                continue
+            parents = self._parents(scope, groups)
+            contexts.append((scope, groups, parents))
+            if self.spec.strategy in EVOLVE or (self.spec.strategy == "evolution" and parents):
+                datasets.update(p["dataset_id"] for p in parents)
+            else:
+                datasets.update(groups)
+        cap = max(6, count // max(2, len(datasets) // 2)) if len(datasets) >= 10 else count
+        streams = _interleave(
+            (self._scope(*context) for context in contexts), self.spec.pack_multiple
+        )
         items = []
+        by_dataset = Counter()
+        overflow = []
         while len(items) < count:
             batch = list(islice(streams, count - len(items)))
             if not batch:
@@ -567,5 +718,15 @@ class FormulaSearch:
             verdicts = self.catalog.validate_expressions([r["expression"] for r in batch])[
                 "results"
             ]
-            items.extend(row for row, v in zip(batch, verdicts, strict=True) if v["ok"])
+            for row, verdict in zip(batch, verdicts, strict=True):
+                if not verdict["ok"]:
+                    continue
+                dataset = row["dataset_id"]
+                if by_dataset[dataset] < cap:
+                    items.append(row)
+                    by_dataset[dataset] += 1
+                elif len(overflow) < count:
+                    overflow.append(row)
+        if len(by_dataset) < 10:
+            items.extend(overflow[: count - len(items)])
         return items

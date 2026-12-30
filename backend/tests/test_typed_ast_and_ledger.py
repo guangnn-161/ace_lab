@@ -27,6 +27,7 @@ from ace_lab.quant.typed_ast import (
     group_key,
     matrix,
     parse_fastexpr_to_ast,
+    walk,
 )
 from test_master_regular_live_worker import FakeBrain, _wait
 
@@ -222,7 +223,7 @@ def test_catalog_generation(lab, strategy, max_ops):
         assert validate_expression(expr)["ok"] and parse_fastexpr_to_ast(expr, META)
         assert ast_op_count(node) == row["op_count"] <= max_ops
         assert ast_datasets(node) == {"d"} and canonical_ast_hash(expr) == row["canonical_ast_hash"]
-        assert "ts_ir" not in expr and "ts_backfill(ts_backfill(" not in expr
+        assert not any(op in expr for op in ("ts_ir", "vec_std_dev", "ts_backfill(ts_backfill("))
         if strategy == "ortho_inner_rank":
             assert row["op_count"] == 5 and "ts_backfill" not in expr
             assert node.op in ("+", "-") and node.left.op == node.right.op == "rank"
@@ -240,6 +241,61 @@ def test_catalog_generation(lab, strategy, max_ops):
     assert not fake.posts and mr.get_run(rid)["candidate_count"] == 30
 
 
+@pytest.mark.parametrize("strategy,max_ops", [("composite", 18), ("ortho_inner_rank", 6)])
+def test_seed_rotation_and_windows(lab, strategy, max_ops):
+    _, mr, _ = lab
+    rid = mr.create_run("rotation", {})["id"]
+    spec = {"strategy": strategy, "seed": 4, "max_ops": max_ops, "count": 30}
+    payload = {"spec": spec, "preview": True}
+    result = mr.feed(rid, payload)
+    assert result["expressions"] == mr.feed(rid, payload)["expressions"]
+    nodes = [ast_from_dict(row["ast"]) for row in result["items"]]
+    assert len(nodes) == 30
+    subsets = {frozenset(n.name for n in walk(node) if isinstance(n, FieldNode)) for node in nodes}
+    assert len(subsets) >= 8
+    parts = [n for node in nodes for n in walk(node) if isinstance(n, OpNode)]
+    time_ops = [n for n in parts if n.op.startswith("ts_")]
+    assert len({n.op for n in time_ops}) >= 4
+    assert {n.args[1].value for n in time_ops} <= set(FormulaSpec().windows)
+    assert FormulaSpec().windows == (22, 44, 66, 88, 126, 176)
+    reducers = {n.op for n in parts if n.op.startswith("vec_")}
+    assert "vec_avg" in reducers and len(reducers) >= 3
+    if strategy == "ortho_inner_rank":
+        assert {n.op for n in nodes} == {"+", "-"}
+    else:
+        assert {len(n.args) for n in nodes} == {2, 3, 4}
+        assert any("(-subtract(" in expr for expr in result["expressions"])
+
+    short = mr.feed(rid, {**payload, "spec": {**spec, "windows": [5, 10]}})
+    assert {n.args[1].value for n in _time_nodes(short)} == {5, 10}
+
+
+def _time_nodes(result):
+    return [
+        n
+        for row in result["items"]
+        for n in walk(ast_from_dict(row["ast"]))
+        if isinstance(n, OpNode) and n.op.startswith("ts_")
+    ]
+
+
+@pytest.mark.parametrize("strategy", ["forge", "composite", "group_neutral", "ortho_inner_rank"])
+def test_optional_backfill(lab, strategy):
+    _, mr, _ = lab
+    rid = mr.create_run("backfill", {})["id"]
+    spec = {"strategy": strategy, "count": 30, "max_ops": 24, "use_backfill": True, "seed": 4}
+    result = mr.feed(rid, {"preview": True, "spec": spec})
+    assert len(result["items"]) == 30
+    assert all("ts_backfill(ts_backfill(" not in expr for expr in result["expressions"])
+    fills = [n for n in _time_nodes(result) if n.op == "ts_backfill"]
+    if strategy == "ortho_inner_rank":
+        assert not fills
+    else:
+        assert {n.args[1].value for n in fills} == {22, 44, 63}
+        assert all(n.args[0].unit == "MATRIX" for n in fills)
+        assert any(isinstance(n.args[0], FieldNode) for n in fills)
+
+
 def test_defaults_and_filters(lab):
     q, mr, fake = lab
     rid = mr.create_run("r", {})["id"]
@@ -251,6 +307,7 @@ def test_defaults_and_filters(lab):
         {"windows": []},
         {"strategy": "llm"},
         {"field_novelty": "bad"},
+        {"use_backfill": "yes"},
     ):
         with pytest.raises(ValueError):
             FormulaSpec.from_dict(invalid)
@@ -287,7 +344,7 @@ def test_defaults_and_filters(lab):
 def test_relink_and_neighborhoods():
     a = parse_fastexpr_to_ast("rank(ts_backfill(x, 22))", META)
     b = parse_fastexpr_to_ast("rank(ts_mean(y, 5))", META)
-    moves = {ast_to_fastexpr(n) for n in ASTPathRelinker().relink(a, b)}
+    moves = {ast_to_fastexpr(n) for n in ASTPathRelinker((5, 22, 66)).relink(a, b)}
     assert {
         "rank(x)",
         "rank(ts_zscore(x, 66))",
@@ -296,7 +353,9 @@ def test_relink_and_neighborhoods():
     } <= moves
     neighbors = {
         ast_to_fastexpr(n)
-        for n in VNS().neighbors(b, [FieldNode("z", "MATRIX", "d")], turnover=0.21, sharpe=-1.2)
+        for n in VNS((5, 10, 22)).neighbors(
+            b, [FieldNode("z", "MATRIX", "d")], turnover=0.21, sharpe=-1.2
+        )
     }
     assert {
         "rank(ts_mean(y, 10))",
@@ -306,6 +365,64 @@ def test_relink_and_neighborhoods():
         "(-rank(ts_mean(y, 5)))",
     } <= neighbors
     assert all(validate_expression(x)["ok"] for x in moves | neighbors)
+
+
+def _record_parents(q, mr, rid, expressions):
+    assert mr.stage_candidates(rid, {"expressions": expressions})["staged_count"] == len(
+        expressions
+    )
+    with q.db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO mr_evaluations(owner,id,candidate_id,scope_id,trial_key,attempt_key,
+                alpha_id,status,partition,metrics_json,checks_json,payload_hash,observed_at)
+            SELECT owner,'eval-' || candidate_id,candidate_id,scope_id,'trial','attempt',
+                NULL,'FAIL','FINAL','{"sharpe":1.1,"turnover":0.19}','[]','hash',1
+            FROM mr_run_candidates WHERE run_id=?
+            """,
+            (rid,),
+        )
+
+
+@pytest.mark.parametrize("strategy", ["vns", "rescue_tuner", "tpe_tune", "path_relink"])
+def test_evolution_respects_window_constraints(lab, strategy):
+    q, mr, _ = lab
+    rid = mr.create_run("evolve", {})["id"]
+    _record_parents(q, mr, rid, ["rank(ts_mean(x, 5))", "rank(ts_backfill(y, lookback=10))"])
+    windows = (44, 66, 88)
+    spec = {"strategy": strategy, "windows": windows, "count": 10}
+    result = mr.feed(rid, {"preview": True, "spec": spec})
+    assert len(result["items"]) == 10
+    found = {
+        n.args[1].value if len(n.args) >= 2 else n.kwargs[0][1].value for n in _time_nodes(result)
+    }
+    assert found and found <= set(windows)
+    if strategy in ("vns", "rescue_tuner"):
+        assert result["expressions"][0].startswith("ts_decay_linear(")
+        assert any(expr.startswith("ts_mean(rank(") for expr in result["expressions"])
+
+
+def test_evolution_balances_datasets(lab):
+    q, mr, _ = lab
+    rid = mr.create_run("allocation", {})["id"]
+    names = [f"model_{i}" for i in range(10)]
+    with q.db.connect() as conn:
+        conn.executemany(
+            "INSERT INTO catalog_field_concepts(field_id,dataset_id,type) VALUES (?,?,'MATRIX')",
+            [(name, name) for name in names],
+        )
+        conn.executemany(
+            """
+            INSERT INTO catalog_field_availability(field_id,instrument,region,delay,universe,coverage)
+            VALUES (?,'EQUITY','USA',1,'TOP3000',.9)
+            """,
+            [(name,) for name in names],
+        )
+    _record_parents(q, mr, rid, [f"rank(ts_mean({name}, 22))" for name in names])
+    result = mr.feed(rid, {"preview": True, "spec": {"strategy": "vns", "count": 100}})
+    assert len(result["items"]) == 100
+    assert set(result["by_dataset"]) == set(names)
+    assert max(result["by_dataset"].values()) <= 20
 
 
 def test_controllers():

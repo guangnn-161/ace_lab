@@ -6,6 +6,8 @@ import random
 from collections import Counter, defaultdict
 from itertools import product
 
+TURNOVER_THRESHOLD = 0.18
+
 
 class ThompsonBandit:
     def __init__(self, arms, *, seed=None, floor=0.05, cap=0.5):
@@ -69,7 +71,13 @@ class MapElitesArchive:
 
 def rescue_tuner(rows):
     return sorted(
-        (r for r in rows if r["sharpe"] >= 1.25 or r["sharpe"] <= -1.2),
+        (
+            r
+            for r in rows
+            if r["sharpe"] >= 1.25
+            or r["sharpe"] <= -1.2
+            or (r.get("turnover") or 0) > TURNOVER_THRESHOLD
+        ),
         key=lambda r: (r["sharpe"] >= 1.58 and _corr(r) <= 0.74, abs(r["sharpe"])),
         reverse=True,
     )
