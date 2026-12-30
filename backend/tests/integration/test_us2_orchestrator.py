@@ -90,8 +90,12 @@ def test_turn_resume_snapshots_and_telemetry(lab):
         assert tokens[key] > 0
     session = client.get(f"{project}/threads").json()[0]["acp_session_id"]
     client.post(f"{url}/messages", json={"content": "continue"}).raise_for_status()
-    assert session and client.get(f"{project}/threads").json()[0]["acp_session_id"] == session
-    assert "analyst" in client.get(f"{url}/messages").json()[-1]["content"]
+    resumed = client.get(f"{project}/threads").json()[0]
+    assert session and resumed["acp_session_id"] == session
+    assert resumed["persona_id"] == "analyst"
+    reply = client.get(f"{url}/messages").json()[-1]
+    assert reply["role"] == "assistant" and "continue" in reply["content"]
+    assert "persona=analyst" not in reply["content"]
 
 
 def test_read_only_cannot_be_overridden(lab):

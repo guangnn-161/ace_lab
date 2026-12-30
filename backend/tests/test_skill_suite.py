@@ -440,10 +440,12 @@ def test_live_prompts(client, catalog, pair, monkeypatch):
     supervisor.send_message(thread["id"], "second")
     (session, first), (loaded, second) = captured
     assert session and session == loaded
-    assert "zeta" in first and "★" in first and "zeta" not in second
+    heading = "Skills (load via ace_lab_playbook on demand): "
+    assert heading + "legacy, zeta*" in first and "zeta" not in second
+    assert second.startswith("[ACE Lab Context Update]\n")
     for text in (first, second):
-        assert text.count("Project skills") == 1 and "persona=critic access=read" in text
-        assert text.index(supervisor.personas.instructions("critic")) < text.index("Project skills")
+        assert text.count(heading) == 1 and "persona=critic access=read" in text
+        assert text.index(supervisor.personas.instructions("critic")) < text.index(heading)
         assert text.index("legacy") < text.index("User:\n")
         assert "MANUAL BODY" not in text and "REFERENCE BODY" not in text
     messages = supervisor.repo.list_messages(thread["id"])

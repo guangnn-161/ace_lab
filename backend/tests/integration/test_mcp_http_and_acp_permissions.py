@@ -1,6 +1,7 @@
 import asyncio
 import json
 from contextlib import closing
+from dataclasses import replace
 from unittest.mock import Mock
 from uuid import UUID
 
@@ -198,3 +199,110 @@ def test_stale_session_handoff(local, monkeypatch):
     assert text.index("[ACE Lab Desktop Environment]") < text.index("role=solo")
     assert "ace_lab_webview_list" in text and "chrome-devtools" in text
     assert "ace_lab_studio_*" in text and "zero auto-submit" in text
+
+
+@pytest.fixture
+def prompt(monkeypatch):
+    capture = Mock(return_value={"stopReason": "end_turn"})
+    monkeypatch.setattr(ACPClient, "session_prompt", capture)
+    return capture
+
+
+def test_acp_context_delta(local, prompt, monkeypatch):
+    state = local.app.state
+    pid = state.workspace.create_project("Research")["id"]
+    thread = state.repo.create_thread(pid, "mock-acp", "Test", persona_id="analyst", access="read")
+    tid = thread["id"]
+    monkeypatch.setattr(
+        state.workspace,
+        "settings",
+        replace(state.settings, katyusha_token="private-one", webview_rpc_token="private-two"),
+    )
+
+    def send(content):
+        thread = state.supervisor.send_message(tid, content)["thread"]
+        assert thread["status"] == "ready", thread
+        prefix, marker, user = prompt.call_args.args[0].partition("User:\n")
+        assert marker and user == content
+        return thread["acp_session_id"], prefix
+
+    session, first = send("first")
+    assert session and len(first) < 1400
+    assert first.startswith("[ACE Lab Desktop Environment]")
+    assert "role=solo persona=analyst access=read" in first
+    assert "Skills (load via ace_lab_playbook on demand): " in first
+    assert "ace-research-guide*" in first
+    assert "[ACE Lab Context] Project: Research" in first
+
+    state.repo.kv_set("ui.view." + pid, {"route": "studio", "active_tab": "results"})
+    state.repo.kv_set(
+        "studio.context." + pid,
+        {
+            "region": "USA",
+            "delay": 0,
+            "universe": "TOP3000",
+            "neutralization": "SECTOR",
+            "active_master_run_id": "master-private-one",
+            "active_super_run_id": "super-private-two",
+        },
+    )
+    resumed, second = send("second")
+    assert resumed == session and len(second) < 350
+    assert second == (
+        "[ACE Lab Context] Project: Research | View: studio/results | "
+        "Scope: USA D0 TOP3000 SECTOR | Active Run: master-[REDACTED], super-[REDACTED]\n\n"
+    )
+
+    state.skills.set_project_skills(pid, [])
+    resumed, update = send("third")
+    assert resumed == session
+    assert update.startswith("[ACE Lab Context Update]\n[ACE Lab Desktop Environment]")
+    assert update.index("[ACE Lab Desktop Environment]") < update.index("role=solo")
+    assert "Skills: none enabled" in update and "ace-research-guide" not in update
+    assert send("fourth") == (session, second)
+
+    state.repo.update_thread(tid, acp_session_id="different")
+    changed, fresh = send("fifth")
+    assert changed == "different" and fresh.startswith("[ACE Lab Desktop Environment]")
+
+
+@pytest.mark.parametrize(
+    "failure,status", [(TimeoutError(), "error"), ({"stopReason": "cancelled"}, "stopped")]
+)
+def test_acp_context_retry(local, prompt, failure, status):
+    state = local.app.state
+    pid = state.workspace.create_project("Retry")["id"]
+    tid = state.repo.create_thread(pid, "mock-acp", "Retry", access="read")["id"]
+    prompt.side_effect = [failure, {"stopReason": "end_turn"}]
+    failed = state.supervisor.send_message(tid, "first")["thread"]
+    assert failed["status"] == status and failed["acp_session_id"]
+    assert state.repo.kv_get("thread.ctx." + tid) is None
+    retried = state.supervisor.send_message(tid, "retry")["thread"]
+    assert retried["status"] == "ready" and retried["acp_session_id"] == failed["acp_session_id"]
+    assert prompt.call_args.args[0].startswith("[ACE Lab Desktop Environment]")
+    assert state.repo.kv_get("thread.ctx." + tid)["session_id"] == retried["acp_session_id"]
+
+
+def test_acp_context_handoff_and_switch(local, prompt):
+    state = local.app.state
+    pid = state.workspace.create_project("Handoff")["id"]
+    tid = state.repo.create_thread(pid, "codex-acp", "Switch", access="read")["id"]
+    state.repo.kv_set("thread.ctx." + tid, {"session_id": "old", "hash": "old"})
+    state.supervisor.switch_thread_model(tid, agent_id="mock-acp")
+    assert state.repo.kv_get("thread.ctx." + tid) is None
+    assert state.repo.kv_get("thread.handoff." + tid) is True
+    state.supervisor.send_message(tid, "start")
+    first = prompt.call_args.args[0]
+    assert first.startswith("[ACE Lab Desktop Environment]") and first.index("User:\n") < 1400
+    assert "[Conversation Handoff Summary]" not in first
+    assert not state.repo.kv_get("thread.handoff." + tid)
+
+    state.repo.add_message(tid, "assistant", "Previous answer")
+    state.repo.kv_set("thread.handoff." + tid, True)
+    state.supervisor.send_message(tid, "resume")
+    resumed = prompt.call_args.args[0]
+    assert resumed.startswith("[Conversation Handoff Summary]") and "Previous answer" in resumed
+    assert "[ACE Lab Desktop Environment]" in resumed
+    assert not state.repo.kv_get("thread.handoff." + tid)
+    state.supervisor.send_message(tid, "again")
+    assert prompt.call_args.args[0].startswith("[ACE Lab Context] ")

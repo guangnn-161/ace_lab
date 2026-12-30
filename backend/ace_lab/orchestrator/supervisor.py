@@ -29,28 +29,10 @@ _TOKENS = (
 )
 _MUTATING = {"edit", "execute", "propose", "split"}
 _DESKTOP_ENVIRONMENT = """[ACE Lab Desktop Environment]
-Start research or coordination turns with ace_lab_lab_overview for a 1-call snapshot of project state,
-BRAIN session, embedded Quant Engine status, active Master Regular / Master SuperAlphas runs, and pending approvals.
-Tool families:
-- Regular / Power Pool / Atom orchestration: use ace_lab_master_* (load playbook `wqb-master-regular`).
-- SuperAlpha orchestration (selection, combo, MAP-Elites, 0-spend source manifests): use ace_lab_super_* (load playbook `wqb-master-super`).
-- Ad-hoc catalog lookup, offline FastExpr validation, recent results, run triage and AI Missions / Candidate Queue staging: use ace_lab_studio_*.
-- Embedded WebView Lab tabs (including WorldQuant BRAIN pages): always use ace_lab_webview_list,
-  ace_lab_webview_inspect, ace_lab_webview_screenshot, ace_lab_webview_open and ace_lab_webview_act
-  (load playbook `ace-webview-research`). Do not call chrome-devtools or ask for Chrome DevTools permission.
-Hard rule: zero auto-submit — never submit any Regular or SuperAlpha to WorldQuant BRAIN.
-Submission co-pilot (REGULAR, POWER_POOL, ATOM only): ace_lab_hub_overview → ace_lab_hub_propose_stage
-→ ace_lab_hub_propose_review → ace_lab_hub_propose_dispatch. Wait for human approval in Approvals
-after each proposal. Use the sealed batch's exact IDs, track and hashes. ZERO auto-submit.
-Only a human may complete the two-step final dispatch. Never call approval or confirm endpoints.
-
-[Data Pipeline & Output Contract]
-- For passed-alpha filtering, ranking or triage, always call ace_lab_alpha_leaderboard first (SQLite-first, 0 BRAIN calls).
-- Use ace_lab_alpha_dossier for one alpha's tests, yearly stats and diagnostics. Never dump raw PnL points.
-- Use ace_lab_local_pnl_corr for date-aligned pairwise cached PnL correlations (0 BRAIN calls). It flags legacy caches missing dates.
-- ACE Lab Quant DB (quant.db) is the single source of truth. Never query raw .db files via ad-hoc shell scripts or dump raw BRAIN JSON or PnL caches into work/.
-- Default to concise Markdown tables, JSON or ace_lab_write_note where available. In ACE Lab, use ace_lab_propose_note for approval.
-- NEVER generate .xlsx spreadsheets, invoke external spreadsheet plugins or run LibreOffice/workbook-render QA loops unless the user explicitly asks for an Excel file."""
+Use ACE Lab MCP tools (`ace_lab_lab_overview`, `ace_lab_master_*`, `ace_lab_super_*`, `ace_lab_studio_*`, `ace_lab_hub_*`).
+For embedded WebView tabs, use `ace_lab_webview_list` / `inspect` / `screenshot` / `open` / `act` — never use `chrome-devtools`.
+SQLite-first (0 BRAIN calls): prefer `ace_lab_alpha_leaderboard`, `ace_lab_alpha_dossier`, `ace_lab_local_pnl_corr`; never query raw `.db` files; NEVER generate .xlsx unless the user explicitly asks for an Excel file.
+Hard rule: zero auto-submit — final BRAIN submission is human-only via Approvals (`ace_lab_hub_propose_*`). Load playbooks on demand with `ace_lab_playbook` / `ace_lab_skill`."""
 
 
 def thread_title(value: str) -> str:
@@ -263,6 +245,7 @@ class AgentSupervisor:
                 clear_acp_session=switched,
             )
             if switched:
+                self.repo.kv_delete(f"thread.ctx.{thread_id}")
                 self.repo.kv_set("thread.handoff." + thread_id, True)
                 note = f"Switched provider to {agent_id} ({model_id or 'default'})"
             elif changed:
@@ -291,36 +274,114 @@ class AgentSupervisor:
         )
         return thread
 
-    def _prompt(self, thread: Row, content: str) -> str:
+    def _compact_skills(self, project_id: str, persona_id: str | None) -> str:
+        if self.skills is None:
+            return ""
+        self.skills.ensure_project_skills_synced(project_id)
+        skills = self.skills.get_project_skills(project_id)["skills"]
+        enabled = [
+            skill["id"] + ("*" if persona_id in skill["recommended_personas"] else "")
+            for skill in skills
+            if skill["enabled"]
+        ]
+        if not enabled:
+            return "Skills: none enabled"
+        return "Skills (load via ace_lab_playbook on demand): " + ", ".join(enabled)
+
+    def _live_context(self, thread: Row) -> str:
+        pid = thread["project_id"]
+
+        def fields(key: str) -> dict:
+            with suppress(json.JSONDecodeError):
+                value = self.repo.kv_get(key + pid)
+                if isinstance(value, dict):
+                    return value
+            return {}
+
+        def label(value) -> str:
+            return " ".join(value.split()) if isinstance(value, str) else ""
+
+        parts = []
+        with suppress(KeyError):
+            if name := label(self.workspace.get_project(pid)["name"]):
+                parts.append(f"Project: {name}")
+        view = fields("ui.view.")
+        route, tab = label(view.get("route")), label(view.get("active_tab"))
+        if route:
+            if tab and tab != route:
+                route += "/" + tab
+            parts.append(f"View: {route}")
+
+        studio = fields("studio.context.")
+        delay = studio.get("delay")
+        scope = [
+            label(studio.get("region")),
+            f"D{delay}" if type(delay) is int else "",
+            label(studio.get("universe")),
+            label(studio.get("neutralization")),
+        ]
+        if any(scope):
+            parts.append("Scope: " + " ".join(filter(None, scope)))
+        runs = [label(studio.get(key)) for key in ("active_master_run_id", "active_super_run_id")]
+        if any(runs):
+            parts.append("Active Run: " + ", ".join(filter(None, runs)))
+        settings = self.workspace.settings
+        context = "[ACE Lab Context] " + " | ".join(parts)
+        return redact_text(redact_text(context, settings.katyusha_token), settings.webview_rpc_token)
+
+    def _handoff_summary(self, thread: Row, content: str) -> str:
+        # The current user message has already been saved. Exclude thinking and tool data.
+        with self.repo.connection() as db:
+            rows = db.execute(
+                "SELECT role, content FROM thread_messages WHERE thread_id = ? "
+                "AND role IN ('user','assistant') AND kind = 'text' ORDER BY id DESC LIMIT 9",
+                (thread["id"],),
+            ).fetchall()
+        if rows and rows[0]["role"] == "user" and rows[0]["content"] == content:
+            rows = rows[1:]
+        history = "\n".join(
+            f"{r['role']}: {r['content']}" for r in reversed(rows[:8]) if r["content"].strip()
+        )
+        if not history.strip():
+            return ""
+        heading = "[Conversation Handoff Summary]\n"
+        settings = self.workspace.settings
+        history = redact_text(
+            redact_text(history, settings.katyusha_token), settings.webview_rpc_token
+        )
+        return heading + history[-(4000 - len(heading)) :]
+
+    def _build_prompt(
+        self, thread: Row, content: str, *, session_id: str | None = None
+    ) -> tuple[str, str]:
         if thread["parent_thread_id"]:
             role = "verifier" if thread["persona_id"] == "critic" else "worker"
         else:
             role = "lead" if self.repo.kv_get(f"thread.split_grant.{thread['id']}") else "solo"
         persona = thread["persona_id"]
         header = f"role={role} persona={persona or 'default'} access={thread['access']}"
-        context = f"{_DESKTOP_ENVIRONMENT}\n\n{header}\n{self.personas.instructions(persona)}"
-        if self.skills is not None:
-            self.skills.ensure_project_skills_synced(thread["project_id"])
-            context += "\n\n" + self.skills.prompt_skill_index(thread["project_id"], persona)
-        if self.repo.kv_get("thread.handoff." + thread["id"]) is True:
-            # The current user message has already been saved. Exclude thinking and tool data.
-            with self.repo.connection() as db:
-                rows = db.execute(
-                    "SELECT role, content FROM thread_messages WHERE thread_id = ? "
-                    "AND role IN ('user','assistant') AND kind = 'text' ORDER BY id DESC LIMIT 9",
-                    (thread["id"],),
-                ).fetchall()
-            if rows and rows[0]["role"] == "user" and rows[0]["content"] == content:
-                rows = rows[1:]
-            history = "\n".join(f"{r['role']}: {r['content']}" for r in reversed(rows[:8]))
-            heading = "[Conversation Handoff Summary]\n"
-            settings = self.workspace.settings
-            history = redact_text(
-                redact_text(history, settings.katyusha_token), settings.webview_rpc_token
-            )
-            summary = heading + history[-(4000 - len(heading)) :]
-            context = summary + "\n\n" + context
-        return f"{context}\n\nUser:\n{content}"
+        persona_txt = self.personas.instructions(persona)
+        skills_line = self._compact_skills(thread["project_id"], persona)
+        static_parts = [_DESKTOP_ENVIRONMENT, header, persona_txt, skills_line]
+        static_block = "\n\n".join(filter(None, static_parts))
+        ctx_hash = hashlib.sha256(static_block.encode("utf-8")).hexdigest()[:16]
+
+        handoff = self.repo.kv_get("thread.handoff." + thread["id"]) is True
+        stored = self.repo.kv_get(f"thread.ctx.{thread['id']}")
+        same_session = (
+            isinstance(stored, dict)
+            and session_id is not None
+            and stored.get("session_id") == session_id
+        )
+        parts = []
+        if handoff or not same_session:
+            if handoff and (summary := self._handoff_summary(thread, content)):
+                parts.append(summary)
+            parts.append(static_block)
+        elif stored.get("hash") != ctx_hash:
+            parts.append(f"[ACE Lab Context Update]\n{static_block}")
+        parts.extend([self._live_context(thread), f"User:\n{content}"])
+        return "\n\n".join(parts), ctx_hash
 
     def _run(self, active: _Active, thread: Row, cwd: str, content: str) -> Row:
         agent = thread["agent_id"]
@@ -352,15 +413,20 @@ class AgentSupervisor:
                     session_id = None
             if not session_id:
                 self.repo.update_thread(thread["id"], acp_session_id=client.session_new())
+            session_id = client.session_id
             if thread["model_id"] and thread["model_id"] != "default":
                 with suppress(NotImplementedError):
                     client.session_set_model(thread["model_id"])
-            result = client.session_prompt(self._prompt(thread, content))
-            if result.get("stopReason") == "cancelled":
+            prompt_text, ctx_hash = self._build_prompt(thread, content, session_id=session_id)
+            result = client.session_prompt(prompt_text)
+            if active.cancelled or result.get("stopReason") == "cancelled":
                 active.cancelled = True
                 raise InterruptedError
             turn.usage.update(result.get("usage", {}))
             message = turn.finish()
+            self.repo.kv_set(
+                f"thread.ctx.{thread['id']}", {"session_id": session_id, "hash": ctx_hash}
+            )
             if self.repo.kv_get("thread.handoff." + thread["id"]) is True:
                 self.repo.kv_delete("thread.handoff." + thread["id"])
             return message
