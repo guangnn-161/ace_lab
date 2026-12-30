@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import time
+from concurrent.futures import CancelledError
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -544,14 +545,26 @@ class SimulationService:
                 break
             if progress:
                 progress(done=idx, total=len(ids), message=f"evidence {idx + 1}/{len(ids)} · {aid}")
-            self_d = _corr_focus(self.brain.get_self_corr(aid), "alpha_min_self_corr", "alpha_max_self_corr")
-            prod_d = _corr_focus(self.brain.get_prod_corr(aid), "alpha_min_prod_corr", "alpha_max_prod_corr")
-            checks_raw = self.brain.get_submission_checks(aid)
-            checks = (
-                checks_raw.get("is", {}).get("checks")
-                if isinstance(checks_raw, dict) and isinstance(checks_raw.get("is"), dict)
-                else checks_raw.get("checks") or []
-            )
+            errors = []
+            fetched = {}
+            for step, fetch in (
+                ("self_corr", self.brain.get_self_corr),
+                ("prod_corr", self.brain.get_prod_corr),
+                ("submission_checks", self.brain.get_submission_checks),
+            ):
+                try:
+                    fetched[step] = fetch(aid, should_cancel=should_cancel)
+                except (SessionExpired, CancelledError):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - isolate endpoint failures
+                    errors.append(f"{step}: {type(exc).__name__}: {exc}")
+            self_d = _corr_focus(fetched.get("self_corr", {}), "alpha_min_self_corr", "alpha_max_self_corr")
+            prod_d = _corr_focus(fetched.get("prod_corr", {}), "alpha_min_prod_corr", "alpha_max_prod_corr")
+            checks_raw = fetched.get("submission_checks", {})
+            check_block = checks_raw.get("is") if isinstance(checks_raw, dict) else None
+            if not isinstance(check_block, dict):
+                check_block = checks_raw if isinstance(checks_raw, dict) else {}
+            checks = check_block.get("checks")
             checks = [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
             pp_val = _pp_corr_from_checks(checks)
             cs = extract_check_summary(checks)
@@ -566,25 +579,30 @@ class SimulationService:
                     f"WHERE {cond} ORDER BY created_at DESC, id DESC LIMIT 1",
                     args,
                 ).fetchone()
-                if row:
+                if row and fetched:
                     ev = json.loads(row[1] or "{}")
-                    ev.update(
-                        alpha_id=aid,
-                        threshold=threshold,
-                        self=self_d,
-                        production=prod_d,
-                        submission_tests=checks,
-                        check_summary=cs,
-                        **telemetry,
-                    )
+                    ev.update(alpha_id=aid, threshold=threshold)
+                    stored_self = self_val
+                    stored_prod = prod_val
+                    if "self_corr" in fetched:
+                        ev["self"] = self_d
+                    elif row[2] is not None:
+                        stored_self = row[2]
+                    if "prod_corr" in fetched:
+                        ev["production"] = prod_d
+                    elif row[3] is not None:
+                        stored_prod = row[3]
+                    checks_fetched = "submission_checks" in fetched
+                    if checks_fetched:
+                        ev.update(submission_tests=checks, check_summary=cs, **telemetry)
                     conn.execute(
                         "UPDATE sim_results SET self_corr=?, prod_corr=?, powerpool_corr=?, "
-                        "tests_failed=?, evidence_json=? WHERE id=?",
+                        "tests_failed=COALESCE(?, tests_failed), evidence_json=? WHERE id=?",
                         (
-                            self_val if self_val is not None else row[2],
-                            prod_val if prod_val is not None else row[3],
+                            stored_self if stored_self is not None else row[2],
+                            stored_prod if stored_prod is not None else row[3],
                             pp_val if pp_val is not None else row[4],
-                            cs["n_fail"],
+                            cs["n_fail"] if checks_fetched else None,
                             json.dumps(ev),
                             row[0],
                         ),
@@ -592,11 +610,11 @@ class SimulationService:
             if include_pnl:
                 try:
                     self.alpha_pnl(aid, refresh=True, owner=owner)
-                except SessionExpired:
+                except (SessionExpired, CancelledError):
                     raise
                 except Exception as exc:  # noqa: BLE001
                     logging.getLogger(__name__).debug("PnL refresh failed for %s: %s", aid, exc)
-            out.append({
+            result = {
                 "alpha_id": aid,
                 "self": self_d,
                 "production": prod_d,
@@ -604,7 +622,10 @@ class SimulationService:
                 "self_corr": self_val,
                 "prod_corr": prod_val,
                 **telemetry,
-            })
+            }
+            if errors:
+                result["error"] = "; ".join(errors)
+            out.append(result)
             if progress:
                 progress(done=idx + 1, total=len(ids), message=f"evidence {idx + 1}/{len(ids)} · {aid}")
         return {"results": out, "count": len(out), "threshold": threshold}

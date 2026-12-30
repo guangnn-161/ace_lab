@@ -546,8 +546,12 @@ class BrainClient:
             time.sleep(delay)
         raise TimeoutError("BRAIN polling limit exceeded")
 
-    def _alpha(self, alpha_id: str, suffix: str) -> Row:
-        return self._request("GET", f"/alphas/{quote(alpha_id, safe='')}/{suffix}").json()
+    def _alpha(
+        self, alpha_id: str, suffix: str, *, should_cancel: Callable[[], bool] | None = None
+    ) -> Row:
+        return self._request(
+            "GET", f"/alphas/{quote(alpha_id, safe='')}/{suffix}", should_cancel=should_cancel
+        ).json()
 
     def get_alpha_pnl(self, alpha_id: str) -> Row:
         return _pnl(self._alpha(alpha_id, "recordsets/pnl"))
@@ -555,14 +559,16 @@ class BrainClient:
     def get_alpha_yearly(self, alpha_id: str) -> Row:
         return self._alpha(alpha_id, "recordsets/yearly-stats")
 
-    def get_self_corr(self, alpha_id: str) -> Row:
-        return self._alpha(alpha_id, "correlations/self")
+    def get_self_corr(self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None) -> Row:
+        return self._alpha(alpha_id, "correlations/self", should_cancel=should_cancel)
 
-    def get_prod_corr(self, alpha_id: str) -> Row:
-        return self._alpha(alpha_id, "correlations/prod")
+    def get_prod_corr(self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None) -> Row:
+        return self._alpha(alpha_id, "correlations/prod", should_cancel=should_cancel)
 
-    def get_submission_checks(self, alpha_id: str) -> Row:
-        return self._alpha(alpha_id, "check")
+    def get_submission_checks(
+        self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None
+    ) -> Row:
+        return self._alpha(alpha_id, "check", should_cancel=should_cancel)
 
     def submit_alpha(self, alpha_id: str) -> Row:
         with self._lock:

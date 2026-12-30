@@ -1,8 +1,11 @@
 import json
-from unittest.mock import Mock
+from concurrent.futures import CancelledError
+from unittest.mock import Mock, call
 
+import httpx
 import pytest
 from ace_lab.quant import BrainClient, CatalogService, QuantDB
+from ace_lab.quant.brain import SessionExpired
 from ace_lab.quant.rankings import RankingsService
 from ace_lab.quant.simulate import SimulationService, extract_check_summary
 
@@ -145,3 +148,74 @@ def test_endpoint_precedence_absolute_limit_and_empty_checks(sim):
     result = sim.evidence_check(["A"])["results"][0]
     assert result["all_checks_pass"] is False
     assert result["theme_multiplier"] is None
+
+
+def test_evidence_continues_after_prod_corr_timeout(sim):
+    with sim.db.connect() as conn:
+        conn.execute("UPDATE sim_results SET prod_corr = 0.6 WHERE alpha_id = 'A'")
+        conn.execute(
+            "INSERT INTO sim_results(alpha_id, expression, alpha_owner) VALUES ('B', 'rank(open)', 'U')"
+        )
+    sim.brain.get_self_corr.side_effect = [{"alpha_max_self_corr": 0.45}, {"alpha_max_self_corr": 0.35}]
+    sim.brain.get_prod_corr.side_effect = [TimeoutError("polling limit"), {"alpha_max_prod_corr": 0.55}]
+    progress = Mock()
+    should_cancel = Mock(return_value=False)
+
+    first, second = sim.evidence_check(["A", "B"], progress=progress, should_cancel=should_cancel)["results"]
+
+    assert first["alpha_id"] == "A"
+    assert first["error"] == "prod_corr: TimeoutError: polling limit"
+    assert (first["self_corr"], first["prod_corr"]) == (0.45, None)
+    assert first["submission_tests"] == [THEME_CHECK, PYRAMID_CHECK]
+    assert second["alpha_id"] == "B"
+    assert "error" not in second
+    assert (second["self_corr"], second["prod_corr"]) == (0.35, 0.55)
+    assert second["all_checks_pass"] is True
+    for fetch in (sim.brain.get_self_corr, sim.brain.get_prod_corr, sim.brain.get_submission_checks):
+        assert fetch.call_args_list == [call("A", should_cancel=should_cancel), call("B", should_cancel=should_cancel)]
+    assert [(c.kwargs["done"], c.kwargs["total"]) for c in progress.call_args_list] == [
+        (0, 2), (1, 2), (1, 2), (2, 2),
+    ]
+    with sim.db.connect() as conn:
+        rows = conn.execute(
+            "SELECT alpha_id, self_corr, prod_corr, evidence_json FROM sim_results ORDER BY alpha_id"
+        ).fetchall()
+    assert [tuple(row)[:3] for row in rows] == [("A", 0.45, 0.6), ("B", 0.35, 0.55)]
+    assert [json.loads(row[3])["submission_tests"] for row in rows] == [[THEME_CHECK, PYRAMID_CHECK]] * 2
+
+
+def test_evidence_keeps_saved_checks_when_fetches_fail(sim):
+    checks = [
+        {"name": "POWER_POOL_CORRELATION", "result": "PASS", "value": 0.2},
+        {"name": "LOW_SHARPE", "result": "FAIL"},
+    ]
+    sim.brain.get_submission_checks.return_value = {"checks": checks}
+    sim.evidence_check(["A"])
+    sim.brain.get_self_corr.side_effect = ValueError("invalid response")
+    sim.brain.get_prod_corr.return_value = {"alpha_max_prod_corr": 0.5}
+    sim.brain.get_submission_checks.side_effect = httpx.HTTPError("checks unavailable")
+
+    result = sim.evidence_check(["A"])["results"][0]
+
+    assert result["error"] == "self_corr: ValueError: invalid response; submission_checks: HTTPError: checks unavailable"
+    assert result["prod_corr"] == 0.5
+    with sim.db.connect() as conn:
+        row = conn.execute(
+            "SELECT self_corr, prod_corr, powerpool_corr, tests_failed, evidence_json FROM sim_results"
+        ).fetchone()
+    assert tuple(row)[:4] == (0.45, 0.5, 0.2, 1)
+    evidence = json.loads(row[4])
+    assert evidence["submission_tests"] == checks
+    assert evidence["check_summary"] == extract_check_summary(checks)
+
+
+@pytest.mark.parametrize("error", [SessionExpired, CancelledError])
+def test_evidence_propagates_fatal_fetch_errors(sim, error):
+    sim.brain.get_self_corr.side_effect = error
+
+    with pytest.raises(error):
+        sim.evidence_check(["A", "B"])
+
+    sim.brain.get_self_corr.assert_called_once_with("A", should_cancel=None)
+    sim.brain.get_prod_corr.assert_not_called()
+    sim.brain.get_submission_checks.assert_not_called()
