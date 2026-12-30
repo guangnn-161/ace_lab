@@ -1,6 +1,6 @@
 ---
 name: ace-lab-orchestrator-lead
-description: Divide bounded quant research across independent worker briefs, verify consistency, and synthesize one clean decision ledger.
+description: Split quant research into worker briefs, verify findings, and synthesize decisions.
 category: orchestration
 version: "2.0.0"
 tags: [split, workers, verification, coordination]

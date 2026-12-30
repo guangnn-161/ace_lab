@@ -2,6 +2,8 @@
 
 Change one axis at a time against a frozen baseline to isolate real signal improvement from curve-fitting.
 
+The native `tpe_tune` priors are `INDUSTRY/8/0.08` and `STATISTICAL/6/0.08` (neutralization/decay/truncation). Limit these axes with `spec.settings_space` for controlled comparisons. `sim_trial_ledger` deduplicates by canonical AST and normalized effective settings across Regular simulation paths.
+
 | Setting | Baseline Guidance | Effect & Tradeoff |
 |---|---|---|
 | `delay` | `1` (standard), `0` (only when point-in-time verified) | Delay 0 raises turnover & lookahead sensitivity; higher hurdles apply. |
@@ -12,3 +14,5 @@ Change one axis at a time against a frozen baseline to isolate real signal impro
 | `pasteurization` | `ON` (recommended) | Removes out-of-universe NaNs/values to keep backtest realistic. |
 | `nan_handling` | `OFF` (explicitly backfill inside expression when needed) | Avoid silent zero-fill bias unless economically justified. |
 | `max_trade` | `OFF` (check liquidity impact explicitly for high-turnover alphas) | Enabling caps daily trading size and tests execution realism. |
+
+Dispatch defaults are `sim_batch_size=10` and `sim_concurrency=10`, with AIMD backoff and recovery. `quick_simulate` accepts 1–200 expressions with one settings object. `batch_simulate` auto-coalesces compatible settings into packs of up to 10. Explicit user overrides use `batch_size` (1–10) and `concurrency` (1–16).

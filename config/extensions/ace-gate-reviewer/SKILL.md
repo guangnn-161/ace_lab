@@ -1,6 +1,6 @@
 ---
 name: ace-gate-reviewer
-description: Audit the four Lab research gates and distinguish failed numeric checks from missing observations across Regular and SuperAlpha runs.
+description: Audit Regular and SuperAlpha research gates for numeric failures and missing evidence.
 category: governance
 version: "2.0.0"
 tags: [gates, leakage, overfit, causality]

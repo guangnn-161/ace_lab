@@ -3,8 +3,20 @@
 ## Non-Negotiable Boundaries
 
 - **ZERO auto-submit**: `/submit` and `/submission-hub/review/*/confirm` are permanently blocked across proxies, permissions, and Master Regular (`ZERO_AUTO_SUBMIT`). Only a human submits on WorldQuant BRAIN.
-- **Human-exclusive spend**: Neither `edit` tools nor `mode = "auto"` can start rounds, refresh remote catalogs, switch live strategies, or reconcile receipts without a human-approved pending write.
+- Route live actions through pending writes in Approvals and follow the active Auto-Approve policy. A feed preview or stage is local and costs zero simulations.
 - **No blind retries**: On `RECONCILE_REQUIRED` or missing POST replies, never repost. Propose `ace_lab_master_propose_reconcile` to settle the receipt via read-only checks.
+
+## Multi-Sim Packing and Trial Ledger
+
+Use the default `sim_batch_size=10` and `sim_concurrency=10`. ACE Lab packs matching settings into requests of up to 10 alphas. AIMD reduces concurrent requests on throttling and ramps back up after clean completions. Use `batch_size` / `concurrency` only for an explicit user override.
+
+The `sim_trial_ledger` enforces zero duplicates per setting with `UNIQUE(owner, experiment_kind, canonical_ast_hash, effective_settings_hash)`. Three layers use that identity:
+
+1. Formula generation filters known staged and historical trials.
+2. Staging excludes duplicate formula/settings pairs in the incoming draft and across runs.
+3. Dispatch atomically claims each pair before sending. The claim is reusable if the request was never posted or was explicitly rejected.
+
+The same canonical alpha can run under a different effective setting by default, and an explicit `allow_duplicates` override can permit a repeat where the native API exposes it.
 
 ## Error Code Recovery Matrix
 

@@ -1,6 +1,6 @@
 ---
 name: wqb-evolution-campaigns
-description: Orchestrate multi-engine search rotations (Master Regular 7 engines and Master SuperAlphas 5 engines) with sealed quotes and cost ROI discipline.
+description: Run native evolutionary search, tune campaign constraints, and manage simulation budgets.
 category: search
 version: "2.0.0"
 tags: [campaigns, evolution, memetic, forge, budget, controller]
@@ -9,4 +9,4 @@ references: [references/campaign-and-controller-guide.md]
 ---
 Load `ace_lab_playbook({"name":"wqb-evolution-campaigns"})` on demand. Read references with `ace_lab_skill`. Respect the thread's access ceiling.
 
-Use `ace_lab_master_strategies` / `ace_lab_master_runs` for Regular-family campaigns and `ace_lab_super_strategies` / `ace_lab_super_runs` for SuperAlpha campaigns. Use `ace_lab_studio_triage` for legacy controller diagnostics.
+Drive native, zero-LLM Master Regular search with `ace_lab_master_feed(..., spec={...})` or optional `policy.auto_feed_spec`. The engine allocates formulas, mates diverse elites, and tunes settings from recorded evidence. For SuperAlpha campaigns use `ace_lab_super_strategies` and `ace_lab_super_runs`.

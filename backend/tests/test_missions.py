@@ -49,10 +49,22 @@ def test_mission_lifecycle_and_stage_progress(settings):
 
         # Verify generated mission brief enforces 0-spend auto + ZERO_AUTO_SUBMIT.
         brief = app.state.missions.build_mission_brief(created)
+        assert len(brief) <= 900
         assert "0-Spend Auto" in brief
         assert "ZERO_AUTO_SUBMIT" in brief
-        assert "snt_score" in brief
+        assert "Pinned Datasets: snt1" in brief
+        assert "Pinned Fields: snt_score" in brief
         assert "wqb-master-regular" in brief
+        assert "ace_lab_master_feed" in brief and "ace_lab_master_propose_*" in brief
+        assert "ace_lab_super_propose_*" not in brief and "ace_lab_hub_propose_*" not in brief
+        long_objective = "Screen sentiment fields. " * 60
+        long_pins = [f"sentiment_field_{index}" for index in range(70)]
+        configured = {**created, "objective": long_objective, "fields": long_pins}
+        brief = app.state.missions.build_mission_brief(configured)
+        launch = app.state.missions.build_mission_brief(configured, include_details=True)
+        assert len(brief) <= 800
+        assert launch.startswith(brief + "\n\n[Mission details]\n")
+        assert long_objective.strip() in launch and ", ".join(long_pins) in launch
 
         # Record tool calls + pending proposal to verify live 5-stage computation.
         digest = hashlib.sha256(b"{}").hexdigest()

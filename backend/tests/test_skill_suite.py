@@ -440,13 +440,14 @@ def test_live_prompts(client, catalog, pair, monkeypatch):
     supervisor.send_message(thread["id"], "second")
     (session, first), (loaded, second) = captured
     assert session and session == loaded
-    heading = "Skills (load via ace_lab_playbook on demand): "
-    assert heading + "legacy, zeta*" in first and "zeta" not in second
+    tools = "(ace_lab_list_skills / ace_lab_playbook)"
+    assert f"Skills: 2 enabled {tools} · ★: zeta\n" in first
+    assert f"Skills: 1 enabled {tools}\n" in second
     assert second.startswith("[ACE Lab Context Update]\n")
     for text in (first, second):
-        assert text.count(heading) == 1 and "persona=critic access=read" in text
-        assert text.index(supervisor.personas.instructions("critic")) < text.index(heading)
-        assert text.index("legacy") < text.index("User:\n")
+        assert text.count("Skills: ") == 1 and "persona=critic access=read" in text
+        assert text.index(supervisor.personas.instructions("critic")) < text.index("Skills: ")
+        assert "legacy" not in text
         assert "MANUAL BODY" not in text and "REFERENCE BODY" not in text
     messages = supervisor.repo.list_messages(thread["id"])
     assert [m["content"] for m in messages if m["role"] == "user"] == ["first", "second"]
@@ -577,14 +578,17 @@ def test_installed_suite(client):
         detail = service.get_skill_detail(key)
         raw = (service.directory / key / "SKILL.md").read_bytes()
         assert len(raw) <= 2000 and len(raw.decode().splitlines()) <= 25
+        assert len(detail["description"]) <= 120
         assert detail["category"] == category and detail["recommended_personas"]
         assert detail["playbook_md"].strip() and detail["skill_md"] == raw.decode()
+        assert "ts_ir" not in detail["skill_md"] and "ts_ir" not in detail["playbook_md"]
         refs = [f"references/{name}.md" for name in names.split()]
         assert [ref["path"] for ref in detail["references"]] == refs
         for ref in detail["references"]:
             assert ref["path"] in detail["playbook_md"]
             body = service.load_component(key, ref["path"])
             assert ref["bytes"] == len(body.encode()) and ref["title"] in body
+            assert "ts_ir" not in body
             if key == "wqb-submission-readiness":
                 for text in (detail["playbook_md"], body):
                     assert "ZERO auto-submit" in text and "only a human" in text.lower()

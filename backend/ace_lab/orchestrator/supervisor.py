@@ -29,10 +29,10 @@ _TOKENS = (
 )
 _MUTATING = {"edit", "execute", "propose", "split"}
 _DESKTOP_ENVIRONMENT = """[ACE Lab Desktop Environment]
-Use ACE Lab MCP tools (`ace_lab_lab_overview`, `ace_lab_master_*`, `ace_lab_super_*`, `ace_lab_studio_*`, `ace_lab_hub_*`).
-For embedded WebView tabs, use `ace_lab_webview_list` / `inspect` / `screenshot` / `open` / `act` — never use `chrome-devtools`.
-SQLite-first (0 BRAIN calls): prefer `ace_lab_alpha_leaderboard`, `ace_lab_alpha_dossier`, `ace_lab_local_pnl_corr`; never query raw `.db` files; NEVER generate .xlsx unless the user explicitly asks for an Excel file.
-Hard rule: zero auto-submit — final BRAIN submission is human-only via Approvals (`ace_lab_hub_propose_*`). Load playbooks on demand with `ace_lab_playbook` / `ace_lab_skill`."""
+ace_lab_studio_* | ace_lab_webview_list / ace_lab_webview_* (no chrome-devtools)
+SQLite-first: ace_lab_alpha_leaderboard, ace_lab_alpha_dossier, ace_lab_local_pnl_corr. No raw .db.
+NEVER generate .xlsx unless the user explicitly asks for an Excel file.
+zero auto-submit. Load ace_lab_playbook."""
 
 
 def thread_title(value: str) -> str:
@@ -276,17 +276,15 @@ class AgentSupervisor:
 
     def _compact_skills(self, project_id: str, persona_id: str | None) -> str:
         if self.skills is None:
-            return ""
+            return "Skills: none enabled"
         self.skills.ensure_project_skills_synced(project_id)
         skills = self.skills.get_project_skills(project_id)["skills"]
-        enabled = [
-            skill["id"] + ("*" if persona_id in skill["recommended_personas"] else "")
-            for skill in skills
-            if skill["enabled"]
-        ]
+        enabled = [skill for skill in skills if skill["enabled"]]
         if not enabled:
             return "Skills: none enabled"
-        return "Skills (load via ace_lab_playbook on demand): " + ", ".join(enabled)
+        line = f"Skills: {len(enabled)} enabled (ace_lab_list_skills / ace_lab_playbook)"
+        starred = [skill["id"] for skill in enabled if persona_id in skill["recommended_personas"]]
+        return line + (" · ★: " + ", ".join(starred) if starred else "")
 
     def _live_context(self, thread: Row) -> str:
         pid = thread["project_id"]
@@ -359,7 +357,15 @@ class AgentSupervisor:
         else:
             role = "lead" if self.repo.kv_get(f"thread.split_grant.{thread['id']}") else "solo"
         persona = thread["persona_id"]
-        header = f"role={role} persona={persona or 'default'} access={thread['access']}"
+        header = " ".join(
+            f"{key}={value}"
+            for key, value, default in (
+                ("role", role, "solo"),
+                ("persona", persona or "default", "default"),
+                ("access", thread["access"], "read_write"),
+            )
+            if value != default
+        )
         persona_txt = self.personas.instructions(persona)
         skills_line = self._compact_skills(thread["project_id"], persona)
         static_parts = [_DESKTOP_ENVIRONMENT, header, persona_txt, skills_line]

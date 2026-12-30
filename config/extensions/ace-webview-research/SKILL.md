@@ -1,6 +1,6 @@
 ---
 name: ace-webview-research
-description: Browse WorldQuant BRAIN competitions, docs, underutilized data, and alpha details safely through ACE Lab's embedded WebView tools.
+description: Browse BRAIN competitions, docs, catalog data, and alpha details through the embedded WebView.
 category: research
 version: "1.0.0"
 tags: [webview, brain, browsing, docs, competitions]

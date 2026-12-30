@@ -1,6 +1,6 @@
 ---
 name: ace-lab-dashboard-builder
-description: Pair recurring Lab watches with dashboard blocks covering Regular, SuperAlpha, catalog coverage, and freshness alerts.
+description: Build Lab dashboards and watches for alpha runs, catalog coverage, and data freshness.
 category: workbench
 version: "2.0.0"
 tags: [dashboard, watch, cards, observability]

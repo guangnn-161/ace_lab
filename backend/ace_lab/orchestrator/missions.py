@@ -272,54 +272,59 @@ class MissionService:
             return prompt
 
     @staticmethod
-    def build_mission_brief(mission: dict[str, Any]) -> str:
-        bp = _BLUEPRINTS_BY_ID.get(mission["blueprint_id"], {})
+    def build_mission_brief(mission: dict[str, Any], *, include_details: bool = False) -> str:
+        blueprint = mission["blueprint_id"]
+        bp = _BLUEPRINTS_BY_ID.get(blueprint, {})
+        view = mission["target_view"]
         sc = mission["scope"]
-        datasets = mission.get("datasets") or []
-        fields = mission.get("fields") or []
-        playbooks = ", ".join(f"`{p}`" for p in bp.get("playbooks") or [])
+        playbooks = ", ".join(bp.get("playbooks") or [])
         objective = (mission.get("objective") or "").strip() or bp.get("summary") or mission["title"]
-        ds_text = ", ".join(datasets) if datasets else "AI Auto-Discover from local catalog"
-        fld_text = ", ".join(fields) if fields else "AI Auto-Discover from local catalog"
-        dispatch = MASTER_REGULAR_DISPATCH + "\n" if mission["target_view"] == "master" else ""
-
-        return (
-            f"[AI Mission Launch — {mission['title']}]\n"
-            f"- Mission ID: `{mission['id']}`\n"
-            f"- Blueprint: `{mission['blueprint_id']}` ({bp.get('label', mission['blueprint_id'])})\n"
-            f"- Track: `{mission['track']}`\n"
-            f"- Target View: `{mission['target_view']}`\n"
-            f"- Scope: instrument={sc['instrument']} | region={sc['region']} | delay=D{sc['delay']} | "
-            f"universe={sc['universe']} | neutralization={sc['neutralization']} | "
-            f"decay={sc['decay']} | truncation={sc['truncation']}\n"
-            f"- Pinned Datasets: {ds_text}\n"
-            f"- Pinned Fields: {fld_text}\n"
-            f"- Max Sim Budget (send_cap): {mission['send_cap']}\n"
-            f"- Required Playbooks: {playbooks or 'none'}\n"
-            f"{dispatch}"
-            f"- Objective: {objective}\n\n"
-            "[Autonomy & Safety Contract — 0-Spend Auto · Human Gate on Final Submission]\n"
-            "1. Execute ALL 0-spend steps autonomously without pausing:\n"
-            "   - Call `ace_lab_lab_overview` first to verify BRAIN session and active runs.\n"
-            "   - Load the required playbooks and perform catalog screening / history reuse / "
-            "offline validation / Power Pool & ATOM budget checking (SQLite-first, 0 BRAIN calls).\n"
-            "   - Register concise hypothesis drafts via `ace_lab_propose_note` when appropriate.\n"
-            "   - Create or update the draft Master Regular (`ace_lab_master_*`) or Master SuperAlphas "
-            "(`ace_lab_super_*`) run. For Master Regular, generate and stage only through "
-            "`ace_lab_master_feed(..., spec={...})`. Never write FastExpr by hand. "
-            "For SuperAlphas, stage pairs. Run preflight and seal a quote.\n"
-            "   - For `submission_prep`, run `ace_lab_alpha_leaderboard`, `ace_lab_alpha_dossier`, "
-            "`ace_lab_local_pnl_corr`, and `ace_lab_hub_overview` first.\n"
-            "2. Whenever an action consumes BRAIN simulations or prepares a submission batch, queue it via "
-            "`ace_lab_master_propose_*`, `ace_lab_super_propose_*`, or `ace_lab_hub_propose_*` into "
-            "**Approvals** and, if pending, STOP with a concise summary listing approval IDs, sealed quote "
-            "ID/hashes, and recommended next step after approval.\n"
-            "3. Hard rules: `ZERO_AUTO_SUBMIT` — never submit or confirm directly. "
-            "Never query raw `.db` files via shell scripts or generate `.xlsx` unless explicitly requested."
-            '\n4. Proposals covered by the active Auto-Approve policy execute automatically and '
-            'return status="approved" with a receipt when available, while final submission '
-            '(`dispatch_review_batch`) ALWAYS requires manual human approval (`ZERO_AUTO_SUBMIT`).'
+        scope = (
+            f"{sc['instrument']}/{sc['region']}/D{sc['delay']}/{sc['universe']}/"
+            f"{sc['neutralization']} · decay={sc['decay']} truncation={sc['truncation']}"
         )
+        lines = [
+            "[AI Mission Launch]",
+            f"ID: {mission['id']} · Blueprint: {blueprint} · Track: {mission['track']} ({view})",
+            f"send_cap={mission['send_cap']} · Playbooks: {playbooks or 'none'}",
+        ]
+        details = [
+            ("Title", mission["title"]),
+            ("Scope", scope),
+            ("Objective", objective),
+        ]
+        if datasets := mission.get("datasets"):
+            details.append(("Pinned Datasets", ", ".join(datasets)))
+        if fields := mission.get("fields"):
+            details.append(("Pinned Fields", ", ".join(fields)))
+        rules = ["0-Spend Auto · ZERO_AUTO_SUBMIT. Load playbooks and use Approvals for spend."]
+        if blueprint == "submission_prep":
+            rules.append("Triage with leaderboard, dossier and local PnL corr, then use ace_lab_hub_propose_*.")
+        elif view == "master":
+            rules.extend([MASTER_REGULAR_DISPATCH, "Preflight, seal a quote, then use ace_lab_master_propose_*."])
+        elif view == "super":
+            rules.append("Validate and stage selection/combo pairs, seal a quote, then use ace_lab_super_propose_*.")
+
+        detail_lines = [f"{label}: {value}" for label, value in details]
+        brief = "\n".join([*lines, *detail_lines, *rules])
+        if len(brief) <= 800:
+            return brief
+
+        # Keep whole field IDs and objectives in the launch prompt if they overflow the brief.
+        compact = [f"{label}: see mission details" for label, _ in details]
+        available = 800 - len("\n".join([*lines, *compact, *rules]))
+        overflow = []
+        for idx, line in enumerate(detail_lines):
+            cost = len(line) - len(compact[idx])
+            if cost <= available:
+                compact[idx] = line
+                available -= cost
+            else:
+                overflow.append(line)
+        brief = "\n".join([*lines, *compact, *rules])
+        if include_details:
+            brief += "\n\n[Mission details]\n" + "\n".join(overflow)
+        return brief
 
     def _enrich(self, project_id: str, mission: dict[str, Any]) -> dict[str, Any]:
         _orchestration_defaults(mission)
@@ -519,7 +524,7 @@ class MissionService:
 
         self._publish_update(mission)
         if auto_start:
-            brief = self.build_mission_brief(mission)
+            brief = self.build_mission_brief(mission, include_details=True)
             threading.Thread(
                 target=self._run_turn,
                 args=(project_id, mission["id"], thread["id"], brief),

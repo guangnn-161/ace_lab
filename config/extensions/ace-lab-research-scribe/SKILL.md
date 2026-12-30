@@ -1,6 +1,6 @@
 ---
 name: ace-lab-research-scribe
-description: Distill dated Regular and SuperAlpha outcomes into clean evidence notes and separate reusable research lessons.
+description: Record dated Regular and SuperAlpha evidence and extract reusable research lessons.
 category: journal
 version: "2.0.0"
 tags: [journal, memory, provenance, notes]

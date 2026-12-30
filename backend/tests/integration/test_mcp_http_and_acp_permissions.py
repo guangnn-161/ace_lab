@@ -196,7 +196,8 @@ def test_stale_session_handoff(local, monkeypatch):
     text = prompt.call_args.args[0]
     assert "[Conversation Handoff Summary]" in text and "Previous answer" in text
     assert text.count("Resume now") == 1 and not state.repo.kv_get("thread.handoff." + tid)
-    assert text.index("[ACE Lab Desktop Environment]") < text.index("role=solo")
+    assert text.index("[ACE Lab Desktop Environment]") < text.index("Skills: ")
+    assert all(token not in text for token in ("role=solo", "persona=default", "access=read_write"))
     assert "ace_lab_webview_list" in text and "chrome-devtools" in text
     assert "ace_lab_studio_*" in text and "zero auto-submit" in text
 
@@ -227,11 +228,11 @@ def test_acp_context_delta(local, prompt, monkeypatch):
         return thread["acp_session_id"], prefix
 
     session, first = send("first")
-    assert session and len(first) < 1400
+    assert session
     assert first.startswith("[ACE Lab Desktop Environment]")
-    assert "role=solo persona=analyst access=read" in first
-    assert "Skills (load via ace_lab_playbook on demand): " in first
-    assert "ace-research-guide*" in first
+    assert "persona=analyst access=read" in first and "role=solo" not in first
+    assert "Skills: 13 enabled (ace_lab_list_skills / ace_lab_playbook) · ★: " in first
+    assert "ace-research-guide" in first
     assert "[ACE Lab Context] Project: Research" in first
 
     state.repo.kv_set("ui.view." + pid, {"route": "studio", "active_tab": "results"})
@@ -247,7 +248,8 @@ def test_acp_context_delta(local, prompt, monkeypatch):
         },
     )
     resumed, second = send("second")
-    assert resumed == session and len(second) < 350
+    assert resumed == session and len(second) <= 220
+    assert second.startswith("[ACE Lab Context] ")
     assert second == (
         "[ACE Lab Context] Project: Research | View: studio/results | "
         "Scope: USA D0 TOP3000 SECTOR | Active Run: master-[REDACTED], super-[REDACTED]\n\n"
@@ -257,7 +259,7 @@ def test_acp_context_delta(local, prompt, monkeypatch):
     resumed, update = send("third")
     assert resumed == session
     assert update.startswith("[ACE Lab Context Update]\n[ACE Lab Desktop Environment]")
-    assert update.index("[ACE Lab Desktop Environment]") < update.index("role=solo")
+    assert update.index("[ACE Lab Desktop Environment]") < update.index("persona=analyst")
     assert "Skills: none enabled" in update and "ace-research-guide" not in update
     assert send("fourth") == (session, second)
 
@@ -286,14 +288,15 @@ def test_acp_context_retry(local, prompt, failure, status):
 def test_acp_context_handoff_and_switch(local, prompt):
     state = local.app.state
     pid = state.workspace.create_project("Handoff")["id"]
-    tid = state.repo.create_thread(pid, "codex-acp", "Switch", access="read")["id"]
+    tid = state.repo.create_thread(pid, "codex-acp", "Switch")["id"]
     state.repo.kv_set("thread.ctx." + tid, {"session_id": "old", "hash": "old"})
     state.supervisor.switch_thread_model(tid, agent_id="mock-acp")
     assert state.repo.kv_get("thread.ctx." + tid) is None
     assert state.repo.kv_get("thread.handoff." + tid) is True
     state.supervisor.send_message(tid, "start")
     first = prompt.call_args.args[0]
-    assert first.startswith("[ACE Lab Desktop Environment]") and first.index("User:\n") < 1400
+    assert first.startswith("[ACE Lab Desktop Environment]") and first.index("User:\n") <= 600
+    assert "Skills: 13 enabled (ace_lab_list_skills / ace_lab_playbook)\n" in first
     assert "[Conversation Handoff Summary]" not in first
     assert not state.repo.kv_get("thread.handoff." + tid)
 
@@ -305,4 +308,5 @@ def test_acp_context_handoff_and_switch(local, prompt):
     assert "[ACE Lab Desktop Environment]" in resumed
     assert not state.repo.kv_get("thread.handoff." + tid)
     state.supervisor.send_message(tid, "again")
-    assert prompt.call_args.args[0].startswith("[ACE Lab Context] ")
+    later = prompt.call_args.args[0]
+    assert later.startswith("[ACE Lab Context] ") and len(later) <= 220

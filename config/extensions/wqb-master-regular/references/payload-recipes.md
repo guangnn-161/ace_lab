@@ -9,7 +9,6 @@ Use these exact JSON shapes when calling `ace_lab_master_*` tools. Always supply
   "request_id": "mr-create-001",
   "draft": {
     "strategy_id": "staged_batch",
-    "params": { "broaden": 2, "invert": true },
     "seed": 42,
     "track": "REGULAR",
     "send_cap": 20,
@@ -45,17 +44,37 @@ Valid `strategy_id` values & optional `params`:
 - `rescue_tuner`: `{"steps": 1..3}`
 - `transfer`: `{"target_scope_ids": ["scope_id_1"]}`
 
-## `ace_lab_master_stage_candidates` & `ace_lab_master_import_history`
+Optional `draft.policy.auto_feed_spec` takes the same constraint object as the feed below. The engine uses it on start or resume with an empty stage queue and remaining `send_cap`. `draft.policy.batch_size` and `draft.policy.concurrency` override the default 10-pack and 10 concurrent requests when the user requests it.
+
+## `ace_lab_master_feed`
 
 ```json
 {
   "run_id": "<run_id>",
-  "request_id": "mr-stage-001",
+  "request_id": "mr-feed-preview-001",
   "expected_revision": 0,
   "scope_ids": ["<scope_id>"],
-  "expressions": ["rank(ts_delta(close, 5) / ts_std_dev(close, 20))"]
+  "dataset_ids": [],
+  "field_ids": [],
+  "preview": true,
+  "spec": {
+    "strategy": "auto",
+    "count": 60,
+    "pack_multiple": 10,
+    "max_ops": 6,
+    "single_dataset": true,
+    "underutilized_only": true,
+    "min_coverage": 0.60,
+    "field_novelty": "any"
+  }
 }
 ```
+
+Supported `spec.strategy` values are `auto`, `forge`, `ortho_inner_rank`, `composite`, `group_neutral`, `evolution`, `path_relink`, `vns`, `tpe_tune`, and `rescue_tuner`.
+Choose `count` from 60–100 in multiples of 10 and set `max_ops >= 9` for `composite`. Empty ID lists enable catalog discovery. Set `field_novelty` to `platform_virgin` or `locally_untested` only when the hypothesis calls for it.
+Stage with `preview: false`, a fresh `request_id`, and the current revision. Repeat trials of the same canonical AST require different effective settings by default.
+
+## `ace_lab_master_import_history`
 
 ```json
 {

@@ -1,6 +1,6 @@
 ---
 name: wqb-master-super
-description: Run unified SuperAlpha selection, combo, MAP-Elites, and 0-spend source-sensitivity workflows via Master SuperAlphas with ZERO auto-submit.
+description: Run SuperAlpha selection, combo search, and zero-spend source sensitivity with sealed quotes.
 version: "1.0.0"
 category: search
 tags: [superalpha, selection, combo, map-elites, zero-auto-submit]

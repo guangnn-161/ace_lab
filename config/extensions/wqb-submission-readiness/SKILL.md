@@ -1,6 +1,6 @@
 ---
 name: wqb-submission-readiness
-description: Audit dated Regular, Power Pool, ATOM, and SuperAlpha evidence for human submission decisions with ZERO auto-submit.
+description: Audit dated alpha evidence and prepare batches for human submission review.
 category: governance
 version: "2.0.0"
 tags: [readiness, correlation, eligibility, power-pool, human-review]

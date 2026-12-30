@@ -1,16 +1,19 @@
 # Campaign & Controller Engine Guide
 
-## Master Regular — 7 Swappable Engines
+## Master Regular Native Formula Search
 
-| Engine | Best Use Case | Typical Next Engine |
-|---|---|---|
-| `staged_batch` | Screen fresh drafted hypotheses & invert strong negatives | `rescue_tuner` or `memetic` |
-| `forge` | Broad dataset/field sweep over screened catalog snapshots | `staged_batch` or `memetic` |
-| `memetic` | Combine verified `IMPORTED_SIGNAL` terms without re-simulating Gen1 | `closed_loop` or `transfer` |
-| `evolution` | Population TPE + MAP-Elites + path relinking over training terms | `rescue_tuner` or `closed_loop` |
-| `closed_loop` | Controlled baseline / sensitivity / ablation evidence generation | `transfer` or human review |
-| `rescue_tuner` | Targeted 1-to-3 step repairs for turnover/fitness/sub-universe fails | `closed_loop` or `memetic` |
-| `transfer` | Cross-region / cross-universe verification (`>= 2` scope IDs) | Human evidence pack |
+The zero-LLM engine consumes typed catalog fields and recorded simulation evidence. Select a family in `ace_lab_master_feed(..., spec={...})`, or pass the same constraint object as `draft.policy.auto_feed_spec` for refills bounded by `send_cap`.
+
+| Component | Decision |
+|---|---|
+| `ThompsonBandit` | Allocates the `auto` mix across strategy arms using simulation outcomes, an exploration floor, and a per-arm cap. |
+| `MapElitesArchive` | Keeps a 6×5 grid per region and dataset (turnover band × operator-family bucket). `pole_pairs()` pairs high-Sharpe elites with low-correlation counterparts. |
+| `ASTPathRelinker` | Swaps compatible typed subtrees between parents. It can strip `ts_backfill` or bridge it with a transform such as `ts_zscore` or `ts_delta`. |
+| `VNS` | Explores windows, transforms, vector reducers, and same-unit field swaps. It can smooth high-turnover candidates or invert strongly negative ones. |
+| `TPEConfigurator` | Ranks unseen settings tuples using outcomes and priors for neutralization/decay/truncation of `INDUSTRY/8/0.08` and `STATISTICAL/6/0.08`. Restrict options through `spec.settings_space` where needed. |
+| `rescue_tuner` | Prioritizes promising near-misses and strong negative candidates from local evidence for typed repairs and settings variants. |
+
+`evolution` interleaves the four focused strategies `path_relink`, `vns`, `tpe_tune`, and `rescue_tuner`. Use staged and historical evidence without repeating an already-tried AST/settings pair. Run-controller choices and cross-scope verification are covered by `wqb-master-regular`.
 
 ## Master SuperAlphas — 5 Swappable Engines
 

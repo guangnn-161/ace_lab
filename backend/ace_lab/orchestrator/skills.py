@@ -23,13 +23,8 @@ _SELECTION = "enabled_extensions"
 _CONFIG = Path(".ace-lab/project.toml")
 PROMPT_INDEX_MAX_CHARS = 4000
 MASTER_REGULAR_DISPATCH = (
-    "Never hand-write FastExpr for Master Regular. Only orchestrate formula constraints with "
-    "`ace_lab_master_feed(..., spec={\"strategy\":\"auto\",\"count\":60,\"max_ops\":6})`. "
-    "Use empty dataset_ids and field_ids for local discovery unless pinned. "
-    "For Master Regular, stay within the approved budget and prefer staging multiples of 10 "
-    "across scopes with matching settings. Let ACE Lab pack full 10-alpha multi-sim requests "
-    "and dispatch them in parallel with adaptive backoff. Only use a smaller probe or override "
-    "`batch_size` or `concurrency` when the user explicitly requests it."
+    "Generate FastExpr only via ace_lab_master_feed(..., spec={...}), in multiples of 10 "
+    "at max adaptive multi-sim concurrency with 0 duplicates per setting unless overridden."
 )
 
 

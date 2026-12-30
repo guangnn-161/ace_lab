@@ -37,7 +37,7 @@ Always pass a unique `request_id` (`[A-Za-z0-9_-]{1,128}`) and the latest `expec
 ```json
 {
   "selections": ["own && turnover < 0.7 && long_count > 100"],
-  "combos": ["s = generate_stats(alpha); ts_ir(s.returns, 250)"],
+  "combos": ["s = generate_stats(alpha); rank(ts_mean(s.returns, 250))"],
   "own_only": true
 }
 ```

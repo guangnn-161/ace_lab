@@ -5,8 +5,8 @@ Use before starting any Regular, Power Pool, Atom, or SuperAlpha study. Bring a 
 1. Call `ace_lab_lab_overview` once and `ace_lab_get_project({})` to confirm session validity, active Master Regular / Master SuperAlphas runs, pending approvals, and project counts. List existing notes with `ace_lab_list_notes({"limit":20})` and read prior registrations via `ace_lab_read_note`.
 2. Complete [the registration](references/hypothesis-template.md) before opening or tuning outcomes. Freeze baseline settings, costs, track (`REGULAR`, `POWER_POOL`, `ATOM`, or `SUPER`), and holdout boundaries.
 3. Hand off execution cleanly to the specialized skill:
-   - Field screening & novelty: `wqb-data-discovery`
-   - FastExpr drafting & Power Pool complexity: `wqb-fastexpr-architect`
+   - Catalog discovery in `wqb-data-discovery` uses `ace_lab_master_feed` with `dataset_ids: []`, `field_ids: []`, and `spec: {underutilized_only: true, min_coverage: 0.60, field_novelty: "any"}` when no IDs are pinned.
+   - Typed formula constraints and Power Pool complexity in `wqb-fastexpr-architect`
    - Unified Regular-family runs: `wqb-master-regular`
    - Unified SuperAlpha runs: `wqb-master-super`
    - Embedded BRAIN documentation / competitions: `ace-webview-research`
