@@ -7,14 +7,15 @@ Local-first multi-agent quantitative research workbench and Electron desktop orc
 ## Prerequisites & External Materials (Not Included)
 
 > [!IMPORTANT]
-> This repository does **not** include any proprietary WorldQuant BRAIN `ace_api` / `ace_lib` libraries, `ace_api` documentation, API keys, credentials, browser sessions, or local simulation databases.
+> **ACE Lab runs standalone** using its built-in `BrainClient` (`httpx`) — no `ace_api` Python package is required to start the app.
 >
-> Users must prepare their own authorized WorldQuant BRAIN access and any external `ace_api` documentation or reference materials locally before running live simulations. All runtime data, SQLite databases, and session secrets stay inside `.ace-lab/` (excluded via `.gitignore`).
+> This repository does **not** include any proprietary WorldQuant BRAIN `ace_api` / `ace_lib` libraries, `ace_api` documentation, API keys, credentials, browser sessions, or local simulation databases. If you want AI agents to consult your own external `ace_api` docs or reference materials, place them locally outside git. All runtime data, SQLite databases, and session secrets stay inside `.ace-lab/` (excluded via `.gitignore`).
 
 Requirements:
 - **Python** `3.12+`
 - **Node.js** `20+` and `npm`
-- Optional agent CLIs (configured in `config/routing.toml`): `agy` (Antigravity ACP) and/or `@agentclientprotocol/codex-acp` (Codex ACP), or direct OpenAI-compatible / Anthropic / Gemini / Ollama API providers via environment variable names.
+- **Git** (required for workspace checkpoints)
+- Optional agent CLIs (configured in `config/routing.toml`): `agy` (Antigravity ACP) and/or `@agentclientprotocol/codex-acp` (Codex ACP) — or connect OpenRouter, OpenAI, Anthropic, Gemini, or Ollama via **Agents & Skills → Add Provider** using environment variable names.
 
 ## Highlights
 
@@ -40,6 +41,11 @@ Requirements:
 
 ### 1. Install Dependencies
 
+> [!NOTE]
+> Editable install (`-e`) is **required** so ACE Lab locates `config/` and `frontend/dist/` from the repository root.
+
+**Windows (PowerShell):**
+
 ```powershell
 # Python backend (from repo root)
 python -m venv .venv
@@ -57,7 +63,23 @@ npm run build
 Set-Location ..
 ```
 
+**macOS / Linux (`bash` / `zsh`):**
+
+```bash
+# Python backend (from repo root)
+python3 -m venv .venv
+./.venv/bin/pip install -e "./backend[dev]"
+
+# Frontend
+cd frontend && npm install && npm run build && cd ..
+
+# Electron desktop shell (optional)
+cd desktop && npm install && npm run build && cd ..
+```
+
 ### 2. Launch
+
+**Windows (PowerShell):**
 
 ```powershell
 # Desktop app (recommended)
@@ -67,15 +89,34 @@ Set-Location ..
 .\run.ps1
 ```
 
-Runtime state is written to `./.ace-lab/` by default (override with `ACE_LAB_HOME`).
+**macOS / Linux (`bash` / `zsh`):**
 
-### 3. CLI Reference
+```bash
+# Web server + UI at http://127.0.0.1:8788
+ACE_LAB_HOME="$PWD/.ace-lab" ./.venv/bin/python -m ace_lab serve --host 127.0.0.1 --port 8788
+
+# Or Electron desktop shell (after building frontend & desktop)
+ACE_LAB_HOME="$PWD/.ace-lab" ./desktop/node_modules/.bin/electron desktop/dist/main.js
+```
+
+Runtime state is written to `./.ace-lab/` by default (override with `ACE_LAB_HOME`). The desktop sidecar automatically resolves Python from `ACE_LAB_PYTHON` → `./.venv` → `../.venv` → `python`/`python3` on `PATH`.
+
+### 3. First-Run Setup (Fresh Install)
+
+On a fresh clone, `.ace-lab/` starts empty (`0` datasets, `0` fields, `0` operators). Complete these four steps once after opening the app:
+
+1. **Create your first project & sync skills**: Open **Workspace & Notes → Projects** (or run `ace-lab init --name "My Alpha Lab" --research-type alpha`) and click **Sync Skills (`13/13`)**.
+2. **Connect an AI Agent / LLM provider**: Use the preconfigured ACP CLIs (`agy` / `codex-acp`), **or** go to **Agents & Skills → Add Provider** (OpenRouter, OpenAI, Anthropic, Gemini, or Ollama). Set your API key environment variable before launching (e.g. `$env:OPENROUTER_API_KEY="..."` on PowerShell or `export OPENROUTER_API_KEY="..."` on bash/zsh), then assign task routing to your provider.
+3. **Sign in to WorldQuant BRAIN & refresh account scope**: Click **BRAIN · Sign in** on the Titlebar (supports Biometric / Persona verification if prompted), then click **Refresh Account Options** to load valid `region / delay / universe / neutralization` choices for your account.
+4. **Populate the local catalog**: Open **Data & Catalog** and sync **Operators / Datasets / Fields** for your target scope (and optionally sync existing alphas in **Portfolio & Ops**).
+
+### 4. CLI Reference
 
 ```powershell
 ace-lab status --json
 ace-lab mcp --list-tools
 ace-lab mcp
-ace-lab init --name "My Research" --type alpha
+ace-lab init --name "My Research" --research-type alpha
 ace-lab watch tick --project <project_id>
 ace-lab gate --item <item_id> --gate hypothesis_register
 ace-lab export --project <project_id>

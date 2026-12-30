@@ -1,10 +1,26 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 export const url = "http://127.0.0.1:8788";
 export const katyushaUrl = url;
 const lab = resolve(__dirname, "../..");
+
+export function resolvePython(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.ACE_LAB_PYTHON?.trim();
+  if (override) return override;
+  const candidates = [
+    resolve(lab, ".venv/Scripts/python.exe"),
+    resolve(lab, ".venv/bin/python"),
+    resolve(lab, "../.venv/Scripts/python.exe"),
+    resolve(lab, "../.venv/bin/python"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return process.platform === "win32" ? "python" : "python3";
+}
 
 async function healthy(timeout: number, origin = url) {
   try {
@@ -21,7 +37,7 @@ const runtime = {
   wait: (ms: number) => sleep(ms),
   probe: (origin: string, timeout: number) => healthy(timeout, origin),
   launch: (args: string[], cwd: string, env: NodeJS.ProcessEnv): ChildProcess =>
-    spawn(resolve(lab, "../.venv/Scripts/python.exe"), args, {
+    spawn(resolvePython(env), args, {
       cwd, env, windowsHide: true, stdio: "ignore",
     }),
 };
@@ -53,7 +69,7 @@ export class Sidecar {
     this.error = null;
     if (await healthy(1000)) return { ready: true, url };
     if (generation !== this.generation) return { ready: false, url };
-    const child = spawn(resolve(lab, "../.venv/Scripts/python.exe"), [
+    const child = spawn(resolvePython(process.env), [
       "-m", "ace_lab", "serve", "--host", "127.0.0.1", "--port", "8788",
     ], {
       cwd: resolve(lab, "backend"), windowsHide: true, stdio: "ignore",
