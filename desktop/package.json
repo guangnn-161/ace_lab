@@ -1,0 +1,19 @@
+{
+  "name": "ace-lab-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "main": "dist/main.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/desktop.test.js"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "typescript": "^5.5.4",
+    "@types/node": "^22.0.0"
+  },
+  "allowScripts": {
+    "electron@35.7.5": true
+  }
+}

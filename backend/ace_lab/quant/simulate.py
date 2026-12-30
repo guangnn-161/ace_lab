@@ -1,0 +1,678 @@
+"""Simulation, cached ISO PnL, evidence refresh, and write-through account alpha sync."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import time
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from . import fastexpr
+from .brain import BrainClient, SessionExpired
+from .catalog import CatalogService
+from .db import QuantDB
+from .jobs import JobRunner
+from .rankings import RankingsService, _finite, _pnl_dates
+
+_TERMINAL = {"PASS", "FAIL", "WARNING"}
+
+
+def _parse_ts(raw: Any) -> float:
+    if not raw:
+        return time.time()
+    try:
+        return datetime.fromisoformat(str(raw)).timestamp()
+    except ValueError:
+        return time.time()
+
+
+def _extract_expr(row: dict[str, Any]) -> str:
+    for key in ("regular", "combo", "super", "selection"):
+        block = row.get(key)
+        if isinstance(block, dict):
+            val = block.get("code") or block.get("expression") or block.get("formula")
+            if val:
+                return str(val)
+        elif isinstance(block, str) and block.strip():
+            return block
+    return str(row.get("expression") or row.get("code") or "")
+
+
+def _extract_checks(row: dict[str, Any]) -> list[dict[str, Any]]:
+    is_block = row.get("is") or row.get("inSample") or {}
+    checks = is_block.get("checks") if isinstance(is_block, dict) else []
+    return [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
+
+
+def _extract_metric(row: dict[str, Any], name: str) -> float | None:
+    is_block = row.get("is") or row.get("inSample") or {}
+    return _finite(is_block.get(name)) if isinstance(is_block, dict) else None
+
+
+def _corr_focus(payload: dict[str, Any], min_key: str, max_key: str, negative: bool = False) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {"min": None, "max": None, "focus": None}
+    records = payload.get("records")
+    schema = payload.get("schema") if isinstance(payload.get("schema"), dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), list) else []
+    lo = _finite(payload.get(min_key) or payload.get("min"))
+    hi = _finite(payload.get(max_key) or payload.get("max"))
+    if records and props:
+        names = [p.get("name", "") for p in props if isinstance(p, dict)]
+        corr_idx = next((i for i, n in enumerate(names) if "corr" in n.lower()), None)
+        if corr_idx is not None:
+            vals = [
+                v for r in records if isinstance(r, list) and corr_idx < len(r)
+                if (v := _finite(r[corr_idx])) is not None
+            ]
+            if vals:
+                lo, hi = min(vals), max(vals)
+    focus = lo if negative else hi
+    return {"min": lo, "max": hi, "focus": focus}
+
+
+def _gate_verdict(sharpe: float | None, fitness: float | None, checks: list[dict[str, Any]]) -> tuple[int, int, list[str]]:
+    failed = [
+        str(c.get("name") or c.get("test") or "CHECK").upper()
+        for c in checks
+        if str(c.get("result") or c.get("status") or "").upper() == "FAIL"
+    ]
+    by_name = {
+        str(c.get("name") or c.get("test") or "").upper(): str(c.get("result") or c.get("status") or "").upper()
+        for c in checks
+    }
+    explicit_pass = by_name.get("LOW_SHARPE") == "PASS" and by_name.get("LOW_FITNESS") == "PASS"
+    metric_pass = sharpe is not None and fitness is not None and sharpe >= 1.58 and fitness >= 1.0
+    passed = not failed and (explicit_pass or metric_pass)
+    reasons = list(failed)
+    if not passed and not reasons:
+        if sharpe is None or sharpe < 1.58:
+            reasons.append("LOW_SHARPE")
+        if fitness is None or fitness < 1.0:
+            reasons.append("LOW_FITNESS")
+    return len(failed), int(passed), reasons
+
+
+def _pp_corr_from_checks(checks: list[dict[str, Any]]) -> float | None:
+    for c in checks:
+        name = str(c.get("name") or c.get("test") or "").upper()
+        status = str(c.get("result") or c.get("status") or "").upper()
+        if "POWER" in name and "CORR" in name and status in _TERMINAL:
+            val = _finite(c.get("value"))
+            if val is not None and -1.0 <= val <= 1.0:
+                return val
+    return None
+
+
+def _normalize_sim_settings(raw: dict[str, Any]) -> dict[str, Any]:
+    universes = raw.get("universes")
+    neuts = raw.get("neutralizations")
+    universe = raw.get("universe") or (universes[0] if isinstance(universes, list) and universes else "TOP3000")
+    neutral = raw.get("neutralization") or (neuts[0] if isinstance(neuts, list) and neuts else "SUBINDUSTRY")
+    return {
+        "instrumentType": str(raw.get("instrumentType") or raw.get("instrument") or "EQUITY").upper(),
+        "region": str(raw.get("region") or "USA").upper(),
+        "delay": int(raw.get("delay") if raw.get("delay") is not None else 1),
+        "universe": str(universe).upper(),
+        "neutralization": str(neutral).upper(),
+        "decay": int(raw.get("decay") if raw.get("decay") is not None else 4),
+        "truncation": float(raw.get("truncation") if raw.get("truncation") is not None else 0.08),
+        "pasteurization": str(raw.get("pasteurization") or "ON").upper(),
+        "unitHandling": str(raw.get("unitHandling") or raw.get("unit_handling") or "VERIFY").upper(),
+        "nanHandling": str(raw.get("nanHandling") or raw.get("nan_handling") or "OFF").upper(),
+        "maxTrade": str(raw.get("maxTrade") or raw.get("max_trade") or "OFF").upper(),
+        "testPeriod": str(raw.get("testPeriod") or raw.get("test_period") or "P0Y0M0D"),
+        "language": str(raw.get("language") or "FASTEXPR").upper(),
+        "visualization": bool(raw.get("visualization", False)),
+    }
+
+
+def _row_to_result(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "record_id": row["id"],
+        "alpha_id": row["alpha_id"],
+        "expr": row["expression"],
+        "expression": row["expression"],
+        "region": row["region"],
+        "delay": row["delay"],
+        "universe": row["universe"],
+        "neutralization": row["neutralization"],
+        "sharpe": row["sharpe"],
+        "fitness": row["fitness"],
+        "turnover": row["turnover"],
+        "margin": row["margin"],
+        "returns": row["returns"],
+        "drawdown": row["drawdown"],
+        "self_corr": row["self_corr"],
+        "prod_corr": row["prod_corr"],
+        "powerpool_corr": row["powerpool_corr"],
+        "tests_failed": row["tests_failed"],
+        "passed": bool(row["passed_gate"]),
+        "passed_gate": bool(row["passed_gate"]),
+        "alpha_source": row["alpha_source"],
+        "n_ops": row["n_ops"],
+        "created_at": row["created_at"],
+    }
+
+
+class SimulationService:
+    def __init__(
+        self,
+        db: QuantDB,
+        brain: BrainClient,
+        jobs: JobRunner,
+        catalog: CatalogService,
+        rankings: RankingsService,
+    ):
+        self.db = db
+        self.brain = brain
+        self.jobs = jobs
+        self.catalog = catalog
+        self.rankings = rankings
+
+    def _owner(self) -> str:
+        ident = self.brain.verified_identity()
+        return str(ident.get("account") or "") if ident else ""
+
+    def summary(self) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            total = int(conn.execute("SELECT count(*) FROM sim_results").fetchone()[0] or 0)
+            passed = int(
+                conn.execute("SELECT count(*) FROM sim_results WHERE passed_gate = 1").fetchone()[0]
+                or 0
+            )
+            by_region = [
+                {"region": r[0], "count": int(r[1]), "passed": int(r[2] or 0)}
+                for r in conn.execute(
+                    "SELECT region, count(*), sum(CASE WHEN passed_gate=1 THEN 1 ELSE 0 END) "
+                    "FROM sim_results GROUP BY region ORDER BY region"
+                )
+            ]
+            by_delay = [
+                {"delay": r[0], "count": int(r[1])}
+                for r in conn.execute(
+                    "SELECT delay, count(*) FROM sim_results GROUP BY delay ORDER BY delay"
+                )
+            ]
+            best = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT alpha_id, expression AS expr, sharpe, fitness, region, delay "
+                    "FROM sim_results WHERE passed_gate=1 ORDER BY fitness DESC LIMIT 8"
+                )
+            ]
+        return {
+            "total": total,
+            "passed": passed,
+            "success_rate": round(passed / total, 3) if total else 0.0,
+            "by_region": by_region,
+            "by_delay": by_delay,
+            "best": best,
+            "funnel": {
+                "simulated": total,
+                "useful": passed,
+                **self.catalog.health(),
+            },
+        }
+
+    def list_results(self, limit: int = 300, owner: str | None = None) -> dict[str, Any]:
+        limit = max(1, min(int(limit), 10000))
+        cond = "WHERE alpha_owner = ?" if owner else ""
+        args: tuple[Any, ...] = (owner,) if owner else ()
+        with self.db.connect() as conn:
+            total = int(conn.execute(f"SELECT count(*) FROM sim_results {cond}", args).fetchone()[0] or 0)
+            rows = conn.execute(
+                f"SELECT id, created_at, alpha_id, expression, region, delay, universe, neutralization, "
+                f"sharpe, fitness, turnover, returns, margin, drawdown, self_corr, prod_corr, "
+                f"powerpool_corr, tests_failed, passed_gate, alpha_source, n_ops "
+                f"FROM sim_results {cond} ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*args, limit),
+            )
+            results = [_row_to_result(dict(r)) for r in rows]
+        return {"results": results, "total": total}
+
+    def passed_alpha_ids(self, limit: int = 40, owner: str | None = None) -> list[str]:
+        cond = "AND alpha_owner = ?" if owner else ""
+        args: tuple[Any, ...] = (owner, max(1, min(limit, 500))) if owner else (max(1, min(limit, 500)),)
+        with self.db.connect() as conn:
+            return [
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT alpha_id FROM sim_results WHERE passed_gate = 1 {cond} "
+                    "ORDER BY fitness DESC, created_at DESC LIMIT ?",
+                    args,
+                )
+                if r[0]
+            ]
+
+    def _upsert_alpha(
+        self, raw: dict[str, Any], owner: str, *, preserve_evidence: bool = True
+    ) -> tuple[bool, bool, dict[str, Any]]:
+        """Persist a finished alpha payload into sim_results. Returns (inserted, passed, summary)."""
+        alpha_id = str(raw.get("id") or raw.get("alpha_id") or "").strip()
+        expr = _extract_expr(raw)
+        if not alpha_id or not expr:
+            return False, False, {}
+        s_raw = raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
+        region = str(s_raw.get("region") or "").upper()
+        delay = int(s_raw.get("delay") if s_raw.get("delay") is not None else 1)
+        universe = str(s_raw.get("universe") or "").upper()
+        neutral = str(s_raw.get("neutralization") or "SUBINDUSTRY").upper()
+        sharpe = _extract_metric(raw, "sharpe")
+        fitness = _extract_metric(raw, "fitness")
+        turnover = _extract_metric(raw, "turnover")
+        returns = _extract_metric(raw, "returns")
+        margin = _extract_metric(raw, "margin")
+        drawdown = _extract_metric(raw, "drawdown")
+        checks = _extract_checks(raw)
+        tests_failed, passed_gate, reasons = _gate_verdict(sharpe, fitness, checks)
+        pp_corr = _pp_corr_from_checks(checks)
+        budget = self.catalog.expression_budget(expr, region=region or None, delay=delay)
+        n_ops = int(budget.get("n_ops") or 0)
+        alpha_source = (
+            "super"
+            if str(raw.get("type") or "").upper() == "SUPER"
+            or fastexpr.is_super_expression(expr)
+            else "simulation"
+        )
+        created_ts = _parse_ts(raw.get("dateCreated") or raw.get("createdAt"))
+        with self.db.connect() as conn:
+            existing = conn.execute(
+                "SELECT id, powerpool_corr FROM sim_results WHERE alpha_id = ? AND alpha_owner = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (alpha_id, owner),
+            ).fetchone()
+            if existing:
+                new_pp = existing[1] if (preserve_evidence and existing[1] is not None) else pp_corr
+                conn.execute(
+                    """UPDATE sim_results SET expression=?, region=?, delay=?, universe=?,
+                    neutralization=?, sharpe=?, fitness=?, turnover=?, returns=?, margin=?,
+                    drawdown=?, powerpool_corr=?, tests_failed=?, passed_gate=?, gate_reasons=?,
+                    n_ops=?, alpha_source=? WHERE id=?""",
+                    (
+                        expr, region, delay, universe, neutral, sharpe, fitness, turnover,
+                        returns, margin, drawdown, new_pp, tests_failed, passed_gate,
+                        json.dumps(reasons), n_ops, alpha_source, existing[0],
+                    ),
+                )
+                inserted = False
+            else:
+                evidence = json.dumps({"submission_tests": checks}) if checks else "{}"
+                conn.execute(
+                    """INSERT INTO sim_results(created_at, alpha_id, expression, region, delay,
+                    universe, neutralization, sharpe, fitness, turnover, returns, margin, drawdown,
+                    powerpool_corr, tests_failed, passed_gate, gate_reasons, n_ops, tagged,
+                    test_period, inversion_candidate, evidence_json, metrics_json, transfer_study_id,
+                    alpha_owner, alpha_source, configuration_json)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','P0Y0M0D',0,?,'{}',0,?,?,?)""",
+                    (
+                        created_ts, alpha_id, expr, region, delay, universe, neutral, sharpe,
+                        fitness, turnover, returns, margin, drawdown, pp_corr, tests_failed,
+                        passed_gate, json.dumps(reasons), n_ops, evidence, owner, alpha_source,
+                        json.dumps(s_raw),
+                    ),
+                )
+                inserted = True
+
+        bps = round(margin * 10000.0, 2) if margin is not None else None
+        summary = {
+            "alpha_id": alpha_id,
+            "expression": expr,
+            "region": region,
+            "delay": delay,
+            "sharpe": sharpe,
+            "fitness": fitness,
+            "turnover": turnover,
+            "margin_bps": bps,
+            "passed": bool(passed_gate),
+            "tests_failed": tests_failed,
+            "operators_pp": budget.get("operators_pp"),
+            "pp_budget_ok": budget.get("pp_budget_ok"),
+        }
+        return inserted, bool(passed_gate), summary
+
+    def quick_simulate(
+        self, expressions: list[str], settings: dict[str, Any], owner: str | None = None
+    ) -> dict[str, Any]:
+        cleaned = [str(e).strip() for e in expressions if str(e).strip()]
+        if not cleaned or len(cleaned) > 50:
+            raise ValueError("Provide 1 to 50 expressions.")
+        verdicts = self.catalog.validate_expressions(cleaned)["results"]
+        bad = [v for v in verdicts if not v.get("ok")]
+        if bad:
+            raise ValueError(f"Invalid FastExpr: {bad[0].get('expr')}")
+        norm = _normalize_sim_settings(settings)
+        acct = owner if owner is not None else self._owner()
+
+        def task(progress, should_cancel):
+            progress(done=0, total=len(cleaned), message=f"Simulating {len(cleaned)} expression(s)…")
+            raw_list = self.brain.simulate_expressions(
+                cleaned,
+                norm,
+                progress=lambda d, t: progress(done=d, total=t, message=f"Simulated {d}/{t}"),
+                should_cancel=should_cancel,
+            )
+            results = []
+            for raw in raw_list:
+                _, _, item = self._upsert_alpha(raw, acct)
+                if item:
+                    results.append(item)
+            return {"results": results, "count": len(results), "settings": norm}
+
+        return {"job_id": self.jobs.submit("quick-simulate", task)}
+
+    def batch_simulate(self, payload: dict[str, Any], owner: str | None = None) -> dict[str, Any]:
+        batches = payload.get("batches") or []
+        if not isinstance(batches, list) or not batches:
+            raise ValueError("No simulation batches provided.")
+        acct = owner if owner is not None else self._owner()
+
+        def task(progress, should_cancel):
+            total = sum(len(b.get("expressions") or []) for b in batches if isinstance(b, dict))
+            done = 0
+            all_results = []
+            for b in batches:
+                if should_cancel():
+                    break
+                exprs = [str(e).strip() for e in (b.get("expressions") or []) if str(e).strip()]
+                norm = _normalize_sim_settings(b.get("settings") or {})
+                base_done = done
+                raw_list = self.brain.simulate_expressions(
+                    exprs,
+                    norm,
+                    progress=lambda d, _t, bd=base_done: progress(
+                        done=bd + d, total=max(1, total), message=f"Simulated {bd + d}/{total}"
+                    ),
+                    should_cancel=should_cancel,
+                )
+                done += len(raw_list)
+                for raw in raw_list:
+                    _, _, item = self._upsert_alpha(raw, acct)
+                    if item:
+                        all_results.append(item)
+            return {"results": all_results, "count": len(all_results)}
+
+        return {"job_id": self.jobs.submit("batch-queue", task)}
+
+    def alpha_pnl(
+        self, alpha_id: str, refresh: bool = False, owner: str | None = None
+    ) -> dict[str, Any]:
+        acct = owner if owner is not None else self._owner()
+        cond = "alpha_id = ? AND alpha_owner = ?" if acct else "alpha_id = ?"
+        args: tuple[Any, ...] = (alpha_id, acct) if acct else (alpha_id,)
+        with self.db.connect() as conn:
+            row = conn.execute(
+                f"SELECT id, evidence_json FROM sim_results WHERE {cond} "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                args,
+            ).fetchone()
+            evidence = json.loads(row[1] or "{}") if row and row[1] else {}
+            cached = evidence.get("pnl_cache") if isinstance(evidence, dict) else None
+            if cached and not refresh:
+                pts = (cached.get("pnl") or {}).get("points") or []
+                return {**cached, "source": "local", "dates_valid": bool(_pnl_dates(pts))}
+
+        pnl = self.brain.get_alpha_pnl(alpha_id)
+        yearly_raw = self.brain.get_alpha_yearly(alpha_id)
+        yearly: list[dict[str, Any]] = []
+        records = yearly_raw.get("records") if isinstance(yearly_raw, dict) else None
+        props = (yearly_raw.get("schema") or {}).get("properties") if isinstance(yearly_raw, dict) else None
+        if isinstance(records, list) and isinstance(props, list):
+            cols = [p.get("name") for p in props if isinstance(p, dict)]
+            for r in records:
+                if isinstance(r, list):
+                    yearly.append({cols[i]: r[i] for i in range(min(len(cols), len(r)))})
+        payload = {"pnl": pnl, "yearly": yearly}
+        fresh_pts = pnl.get("points") or []
+        if row:
+            with self.db.connect() as conn:
+                cur = conn.execute("SELECT evidence_json FROM sim_results WHERE id = ?", (row[0],)).fetchone()
+                if cur:
+                    ev = json.loads(cur[0] or "{}")
+                    prev = ev.get("pnl_cache") if isinstance(ev.get("pnl_cache"), dict) else {}
+                    if not fresh_pts and (prev.get("pnl") or {}).get("points"):
+                        payload["pnl"] = prev["pnl"]
+                    if not yearly and prev.get("yearly"):
+                        payload["yearly"] = prev["yearly"]
+                    ev["pnl_cache"] = payload
+                    conn.execute("UPDATE sim_results SET evidence_json = ? WHERE id = ?", (json.dumps(ev), row[0]))
+        return {
+            **payload,
+            "source": "brain",
+            "dates_valid": bool(_pnl_dates((payload.get("pnl") or {}).get("points") or [])),
+        }
+
+    def evidence_check(
+        self,
+        alpha_ids: list[str],
+        threshold: float = 0.7,
+        include_pnl: bool = False,
+        progress=None,
+        should_cancel=None,
+    ) -> dict[str, Any]:
+        ids = list(dict.fromkeys(str(a).strip() for a in alpha_ids if str(a).strip()))
+        owner = self._owner()
+        out = []
+        for idx, aid in enumerate(ids):
+            if should_cancel and should_cancel():
+                break
+            if progress:
+                progress(done=idx, total=len(ids), message=f"evidence {idx + 1}/{len(ids)} · {aid}")
+            self_d = _corr_focus(self.brain.get_self_corr(aid), "alpha_min_self_corr", "alpha_max_self_corr")
+            prod_d = _corr_focus(self.brain.get_prod_corr(aid), "alpha_min_prod_corr", "alpha_max_prod_corr")
+            checks_raw = self.brain.get_submission_checks(aid)
+            checks = (
+                checks_raw.get("is", {}).get("checks")
+                if isinstance(checks_raw, dict) and isinstance(checks_raw.get("is"), dict)
+                else checks_raw.get("checks") or []
+            )
+            if not isinstance(checks, list):
+                checks = []
+            pp_val = _pp_corr_from_checks(checks)
+            n_fail = sum(1 for c in checks if isinstance(c, dict) and str(c.get("result") or "").upper() == "FAIL")
+            with self.db.connect() as conn:
+                cond = "alpha_id = ? AND alpha_owner = ?" if owner else "alpha_id = ?"
+                args: tuple[Any, ...] = (aid, owner) if owner else (aid,)
+                row = conn.execute(
+                    f"SELECT id, evidence_json, self_corr, prod_corr, powerpool_corr FROM sim_results "
+                    f"WHERE {cond} ORDER BY created_at DESC, id DESC LIMIT 1",
+                    args,
+                ).fetchone()
+                if row:
+                    ev = json.loads(row[1] or "{}")
+                    ev.update(
+                        alpha_id=aid,
+                        threshold=threshold,
+                        self=self_d,
+                        production=prod_d,
+                        submission_tests=checks,
+                    )
+                    conn.execute(
+                        "UPDATE sim_results SET self_corr=?, prod_corr=?, powerpool_corr=?, "
+                        "tests_failed=?, evidence_json=? WHERE id=?",
+                        (
+                            self_d["focus"] if self_d["focus"] is not None else row[2],
+                            prod_d["focus"] if prod_d["focus"] is not None else row[3],
+                            pp_val if pp_val is not None else row[4],
+                            n_fail,
+                            json.dumps(ev),
+                            row[0],
+                        ),
+                    )
+            if include_pnl:
+                try:
+                    self.alpha_pnl(aid, refresh=True, owner=owner)
+                except SessionExpired:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logging.getLogger(__name__).debug("PnL refresh failed for %s: %s", aid, exc)
+            out.append({"alpha_id": aid, "self": self_d, "production": prod_d, "submission_tests": checks})
+            if progress:
+                progress(done=idx + 1, total=len(ids), message=f"evidence {idx + 1}/{len(ids)} · {aid}")
+        return {"results": out, "count": len(out), "threshold": threshold}
+
+    def prod_corr_check(self, alpha_ids: list[str], threshold: float = 0.7, progress=None) -> dict[str, Any]:
+        ids = list(dict.fromkeys(str(a).strip() for a in alpha_ids if str(a).strip()))
+        owner = self._owner()
+        results = []
+        for idx, aid in enumerate(ids):
+            if progress:
+                progress(done=idx, total=len(ids), message=f"prod-corr {idx + 1}/{len(ids)} · {aid}")
+            dist = _corr_focus(self.brain.get_prod_corr(aid), "alpha_min_prod_corr", "alpha_max_prod_corr")
+            val = dist["focus"]
+            ok = val is not None and abs(val) < threshold
+            if val is not None:
+                with self.db.connect() as conn:
+                    cond = "alpha_id = ? AND alpha_owner = ?" if owner else "alpha_id = ?"
+                    args: tuple[Any, ...] = (aid, owner) if owner else (aid,)
+                    row = conn.execute(
+                        f"SELECT id FROM sim_results WHERE {cond} ORDER BY created_at DESC LIMIT 1", args
+                    ).fetchone()
+                    if row:
+                        conn.execute("UPDATE sim_results SET prod_corr = ? WHERE id = ?", (val, row[0]))
+            results.append({"alpha_id": aid, "value": val, "submittable": ok, "threshold": threshold})
+        sub = [r["alpha_id"] for r in results if r["submittable"]]
+        return {"threshold": threshold, "results": results, "submittable": sub, "n_submittable": len(sub)}
+
+    def sync_unsubmitted_alphas(
+        self,
+        *,
+        region: str | None = None,
+        delay: int | None = None,
+        days: int = 90,
+        limit: int = 500,
+        passed_only: bool = True,
+        progress=None,
+        should_cancel=None,
+    ) -> dict[str, Any]:
+        days = max(1, min(int(days), 3650))
+        limit = max(1, min(int(limit), 1000))
+        region = region.strip().upper() if region else None
+        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+        owner = self._owner()
+        fetched = inserted = updated = skipped = passed_synced = offset = 0
+        while fetched < limit and not (should_cancel and should_cancel()):
+            page = self.brain.list_user_alphas(
+                status="UNSUBMITTED",
+                region=region,
+                delay=delay,
+                cutoff_iso=cutoff,
+                offset=offset,
+                limit=min(50, limit - fetched),
+            )
+            items = page.get("results") if isinstance(page, dict) else []
+            if not isinstance(items, list) or not items:
+                break
+            for raw in items:
+                if not isinstance(raw, dict):
+                    continue
+                fetched += 1
+                sharpe = _extract_metric(raw, "sharpe")
+                fitness = _extract_metric(raw, "fitness")
+                checks = _extract_checks(raw)
+                _, is_pass, _ = _gate_verdict(sharpe, fitness, checks)
+                if passed_only and not is_pass:
+                    skipped += 1
+                    continue
+                was_inserted, did_pass, info = self._upsert_alpha(raw, owner, preserve_evidence=True)
+                if not info:
+                    skipped += 1
+                    continue
+                inserted += int(was_inserted)
+                updated += int(not was_inserted)
+                passed_synced += int(did_pass)
+            if progress:
+                progress(done=fetched, total=limit, message=f"Synced {fetched} unsubmitted alpha(s)")
+            offset += len(items)
+            if len(items) < 50 or offset >= int(page.get("count") or 0):
+                break
+        return {
+            "fetched": fetched,
+            "inserted": inserted,
+            "updated": updated,
+            "skipped": skipped,
+            "passed_synced": passed_synced,
+            "region": region,
+            "delay": delay,
+            "days": days,
+            "cancelled": bool(should_cancel and should_cancel()),
+        }
+
+    def sync_submitted_alphas(self, progress=None, should_cancel=None) -> dict[str, Any]:
+        fetched = offset = 0
+        now = time.time()
+        while not (should_cancel and should_cancel()):
+            page = self.brain.list_user_alphas(status="ACTIVE", offset=offset, limit=50)
+            items = page.get("results") if isinstance(page, dict) else []
+            if not isinstance(items, list) or not items:
+                break
+            with self.db.connect() as conn:
+                for raw in items:
+                    aid = str(raw.get("id") or "")
+                    if not aid:
+                        continue
+                    expr = _extract_expr(raw)
+                    s_raw = raw.get("settings") or {}
+                    metrics = {
+                        k: _extract_metric(raw, k)
+                        for k in ("sharpe", "fitness", "turnover", "returns", "margin", "drawdown")
+                    }
+                    conn.execute(
+                        """INSERT OR REPLACE INTO account_alpha_snapshots(
+                        alpha_id, created_at, fetched_at, status, region, delay, universe,
+                        expression, operators_json, fields_json, datasets_json, metrics_json, payload_json)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            aid, _parse_ts(raw.get("dateCreated")), now,
+                            str(raw.get("status") or "ACTIVE"), str(s_raw.get("region") or ""),
+                            int(s_raw.get("delay") or 1), str(s_raw.get("universe") or ""),
+                            expr, "[]", "[]", "[]", json.dumps(metrics), json.dumps(raw),
+                        ),
+                    )
+                    fetched += 1
+            if progress:
+                progress(done=fetched, total=int(page.get("count") or fetched), message=f"Synced {fetched} submitted")
+            offset += len(items)
+            if len(items) < 50 or offset >= int(page.get("count") or 0):
+                break
+        return {"fetched": fetched, "cancelled": bool(should_cancel and should_cancel())}
+
+    def my_alphas_report(self) -> dict[str, Any]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT alpha_id, created_at, fetched_at, status, region, delay, universe, "
+                "expression, metrics_json FROM account_alpha_snapshots ORDER BY created_at DESC"
+            ).fetchall()
+        alphas = [
+            {
+                "id": r[0],
+                "created_at": r[1],
+                "fetched_at": r[2],
+                "status": r[3],
+                "region": r[4],
+                "delay": r[5],
+                "universe": r[6],
+                "expression": r[7],
+                "metrics": json.loads(r[8] or "{}"),
+            }
+            for r in rows
+        ]
+        return {"alphas": alphas, "count": len(alphas)}
+
+    def clear_results(self) -> dict[str, int]:
+        with self.db.connect() as conn:
+            n = conn.execute("DELETE FROM sim_results").rowcount
+        return {"deleted": int(n or 0)}
+
+    def prune_bad_results(self, min_sharpe: float = 0.5, min_fitness: float = 0.5) -> dict[str, Any]:
+        if not (math.isfinite(min_sharpe) and math.isfinite(min_fitness)):
+            raise ValueError("Invalid thresholds")
+        with self.db.connect() as conn:
+            n = conn.execute(
+                "DELETE FROM sim_results WHERE coalesce(sharpe,0) < ? AND coalesce(sharpe,0) > -? "
+                "AND coalesce(fitness,0) < ? AND coalesce(fitness,0) > -?",
+                (min_sharpe, min_sharpe, min_fitness, min_fitness),
+            ).rowcount
+        return {"deleted": int(n or 0), "min_sharpe": min_sharpe, "min_fitness": min_fitness}

@@ -1,0 +1,42 @@
+[tasks.chat]
+agent = "antigravity-acp"
+model = "default"
+effort = "medium"
+
+[tasks.analysis]
+agent = "codex-acp"
+model = "default"
+effort = "high"
+
+[tasks.hypothesis]
+agent = "codex-acp"
+model = "default"
+effort = "medium"
+
+[tasks.review]
+agent = "antigravity-acp"
+model = "default"
+effort = "high"
+
+[tasks.journal]
+agent = "codex-acp"
+model = "default"
+effort = "medium"
+
+[orchestration.roles]
+solo = "antigravity-acp"
+lead = "codex-acp"
+worker = "codex-acp"
+verifier = "antigravity-acp"
+
+[adapters.antigravity-acp]
+command = "agy"
+args = ["acp", "--process-per-session"]
+
+[adapters.codex-acp]
+command = "npx"
+args = ["-y", "@agentclientprotocol/codex-acp"]
+
+[adapters.mock-acp]
+command = "{python}"
+args = ["-m", "ace_lab.orchestrator.mock_acp"]
