@@ -2,7 +2,6 @@
 
 import json
 import math
-import os
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -11,7 +10,6 @@ from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from http.cookiejar import Cookie
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any, Protocol
 from urllib.parse import quote, urljoin, urlsplit
 from uuid import uuid4
@@ -19,6 +17,8 @@ from uuid import uuid4
 import httpx
 
 from ace_lab.config import Settings
+
+from .credentials import CredentialStore, _write_json
 
 _API = "https://api.worldquantbrain.com"
 Row = dict[str, Any]
@@ -30,15 +30,6 @@ class SessionExpired(RuntimeError):
 
 class _SubmissionHub(Protocol):
     def consume_confirmation(self, alpha_id: str, account: str, generation: str) -> bool: ...
-
-
-def _write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(mode=0o755 if os.name == "nt" else 0o700, parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete_on_close=False) as f:
-        os.chmod(f.name, 0o600)
-        json.dump(data, f, ensure_ascii=False, allow_nan=False)
-        f.close()
-        os.replace(f.name, path)
 
 
 def _read(path: Path) -> Row:
@@ -143,6 +134,10 @@ class BrainClient:
         submission_hub: _SubmissionHub | None = None,
     ):
         secrets = settings.home / "secrets"
+        self._creds = CredentialStore(secrets / "brain_credentials.json")
+        self._pending_save: tuple[str, str] | None = None
+        self._signed_out_explicitly = False
+        self._authenticating: httpx.Client | None = None
         self._session = secrets / "brain_session.json"
         self._status = secrets / "session-status.json"
         self._profile = secrets / "brain-profile.json"
@@ -156,7 +151,6 @@ class BrainClient:
         self._account = ""
         self._regions: list[str] = []
         self._probe_thread: threading.Thread | None = None
-        self._next_probe = 0.0
         cache = _read(self._status)
         self._expires = float(
             cache.get("expires_at") or cache.get("_cached_at", 0) + (cache.get("remaining") or 0)
@@ -188,23 +182,39 @@ class BrainClient:
         return httpx.Client(base_url=_API, transport=self._transport, trust_env=False, timeout=30)
 
     def close(self) -> None:
-        self._client.close()
+        with self._lock:
+            self._authenticating = None
+            self._pending_save = None
+            self._client.close()
 
-    def _reset(self) -> None:
+    def _reset(self, replacement: httpx.Client | None = None) -> None:
         self._client.close()
-        self._client = self._new_client()
+        self._client = replacement or self._new_client()
+        self._authenticating = None
+        self._pending_save = None
         self._generation = uuid4().hex
         self._ticket = {}
         self._account = ""
         self._regions = []
-        self._expires = self._next_probe = 0.0
+        self._expires = 0.0
         self._probe_thread = None
         for path in (self._session, self._status, self._profile):
             path.unlink(missing_ok=True)
 
-    def sign_out(self) -> Row:
+    def sign_out(self, *, forget_credentials: bool = False) -> Row:
         with self._lock:
+            self._signed_out_explicitly = True
             self._reset()
+            if forget_credentials:
+                self._creds.clear()
+            return self.login_status()
+
+    def forget_credentials(self) -> Row:
+        with self._lock:
+            self._pending_save = None
+            if self._authenticating is not self._client:
+                self._authenticating = None  # Discard an outstanding silent renewal.
+            self._creds.clear()
             return self.login_status()
 
     def _save_cookies(self) -> None:
@@ -219,18 +229,38 @@ class BrainClient:
                 "status": "authenticated" if active else "signed_out",
                 "state": "done" if active else "idle",
                 "ok": active,
-                "credentials_saved": False,
+                **self._creds.status(),
                 **self._ticket,
             }
 
-    def begin_login(self, email: str | None = None, password: str | None = None) -> Row:
-        if not email or not password:
+    def begin_login(
+        self, email: str | None = None, password: str | None = None, *, remember: bool = True
+    ) -> Row:
+        if isinstance(email, str):
+            email = email.strip()
+        if any(v is not None and not isinstance(v, str) for v in (email, password)):
             raise ValueError("Email and password are required")
         with self._lock:
+            if not email and not password:
+                saved = self._creds.load()
+                if saved is None:
+                    raise ValueError("Email and password are required")
+                email, password = saved
+                pending_save = None
+            elif not email or not password:
+                raise ValueError("Email and password are required")
+            else:
+                pending_save = (email, password) if remember else None
             self._reset()
+            self._pending_save = pending_save
+            self._signed_out_explicitly = False
             client = self._client
-        response = client.post("/authentication", auth=(email, password))
-        if response.status_code == 401:
+            self._authenticating = client
+        try:
+            response = client.post("/authentication", auth=(email, password))
+            if response.status_code != 401:
+                response.raise_for_status()
+                return self._adopt(client, response)
             location = response.headers.get("Location") or response.headers.get("persona")
             if not location:
                 raise SessionExpired("Sign-in failed")
@@ -269,8 +299,12 @@ class BrainClient:
                     "biometric_url": url,
                 }
                 return self.login_status()
-        response.raise_for_status()
-        return self._adopt(client, response)
+        finally:
+            with self._lock:
+                if self._authenticating is client:
+                    self._authenticating = None
+                    if not self._ticket:
+                        self._pending_save = None
 
     def complete_login(self, ticket_id: str | None = None) -> Row:
         with self._lock:
@@ -288,16 +322,33 @@ class BrainClient:
             if client is not self._client:
                 raise SessionExpired("Sign-in superseded")
             self._ticket = {}
-            self._save_cookies()
-        payload = (
-            response.json()
-            if response.content and response.url.host == "api.worldquantbrain.com"
-            else {}
-        )
-        if not any(payload.get(key) for key in ("user", "user_id", "id")):
-            payload = self._request("GET", "/authentication", client=client).json()
-        self._verify(client, payload)
-        return self.login_status()
+            self._authenticating = client
+        try:
+            payload = (
+                response.json()
+                if response.content and response.url.host == "api.worldquantbrain.com"
+                else {}
+            )
+            if not isinstance(payload, dict):
+                raise SessionExpired("Unexpected authentication response")
+            if not any(payload.get(key) for key in ("user", "user_id", "id")):
+                payload = self._request("GET", "/authentication", client=client).json()
+            self._verify(client, payload)
+            with self._lock:
+                if client is not self._client:
+                    raise SessionExpired("Sign-in superseded")
+                if self._pending_save is not None:
+                    creds, self._pending_save = self._pending_save, None
+                    try:
+                        self._creds.save(*creds)
+                    except OSError:
+                        pass  # Keep the verified session even if local storage fails.
+                return self.login_status()
+        finally:
+            with self._lock:
+                if self._authenticating is client:
+                    self._authenticating = None
+                    self._pending_save = None
 
     def _verify(self, client: httpx.Client, payload: Row) -> None:
         user = payload.get("user") or {}
@@ -316,7 +367,6 @@ class BrainClient:
                 self._regions = []
             self._account = str(account)
             self._expires = _expiry(payload, client)
-            self._next_probe = min(self._expires, time.time() + 60)
             self._save_cookies()
             _write_json(
                 self._profile,
@@ -343,23 +393,64 @@ class BrainClient:
         try:
             self._verify(client, self._request("GET", "/authentication", client=client).json())
         except (httpx.HTTPError, SessionExpired, ValueError, KeyError, OSError):
-            with self._lock:
-                if client is self._client:
-                    self._next_probe = time.time() + 5
+            pass
         finally:
             with self._lock:
                 if client is self._client:
                     self._probe_thread = None
 
+    def _can_renew(self) -> bool:
+        return not (
+            self._ticket
+            or self._signed_out_explicitly
+            or self._authenticating
+            or ((self._account or self._client.cookies) and self._expires > time.time())
+        )
+
+    def _try_silent_reauth(self) -> bool:
+        with self._lock:
+            if not self._can_renew():
+                return False
+            saved = self._creds.load()
+            if saved is None:
+                return False
+            try:
+                client = self._new_client()
+            except (httpx.HTTPError, ValueError, OSError):
+                return False
+            self._authenticating = client
+        try:
+            response = client.post("/authentication", auth=saved)
+            if not 200 <= response.status_code < 300:
+                return False
+            with self._lock:
+                if self._authenticating is not client or self._signed_out_explicitly or self._ticket:
+                    return False
+                self._reset(client)
+                self._authenticating = client
+            self._adopt(client, response)
+            return True
+        except (httpx.HTTPError, SessionExpired, ValueError, KeyError, OSError):
+            with self._lock:
+                if self._client is client:
+                    self._reset()
+            return False
+        finally:
+            with self._lock:
+                if self._authenticating is client:
+                    self._authenticating = None
+                if self._client is not client:
+                    client.close()
+
     def session_status(self, passive: bool = True) -> Row:
         with self._lock:
             client = self._client
-            now = time.time()
             if (
-                client.cookies
+                not passive
+                and client.cookies
                 and not self._ticket
+                and not self._authenticating
                 and not self._probe_thread
-                and (not passive or now >= self._next_probe)
             ):
                 self._probe_thread = threading.Thread(
                     target=self._probe, args=(client,), daemon=True
@@ -368,6 +459,11 @@ class BrainClient:
             worker = self._probe_thread
         if worker and not passive:
             worker.join()
+        if not passive:
+            with self._lock:
+                renew = self._can_renew()
+            if renew:
+                self._try_silent_reauth()
         with self._lock:
             remaining = max(0, int(self._expires - time.time()))
             active = bool(self._client.cookies and remaining and not self._ticket)

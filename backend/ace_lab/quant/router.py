@@ -167,7 +167,9 @@ class QuantEngine:
         @r.post("/settings/login/begin")
         async def login_begin(request: Request):
             body = await request.json() if await request.body() else {}
-            return self.brain.begin_login(body.get("email"), body.get("password"))
+            return self.brain.begin_login(
+                body.get("email"), body.get("password"), remember=bool(body.get("remember", True))
+            )
 
         @r.post("/settings/login/complete")
         async def login_complete(request: Request):
@@ -175,8 +177,13 @@ class QuantEngine:
             return self.brain.complete_login(body.get("ticket_id") or body.get("auth_id"))
 
         @r.post("/settings/login/signout")
-        def login_signout():
-            return self.brain.sign_out()
+        async def login_signout(request: Request):
+            body = await request.json() if await request.body() else {}
+            return self.brain.sign_out(forget_credentials=body.get("forget_credentials") is True)
+
+        @r.post("/settings/login/forget")
+        def login_forget():
+            return self.brain.forget_credentials()
 
         @r.get("/data/options")
         def data_options(refresh: bool = False):

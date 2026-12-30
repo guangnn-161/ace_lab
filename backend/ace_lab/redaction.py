@@ -49,6 +49,6 @@ def is_secret_filename(path: str | PurePath) -> bool:
     return (
         "secrets" in candidate.parts
         or name.startswith(".env")
-        or name in {"auth.json", "account.json", "session.pkl"}
+        or name in {"auth.json", "account.json", "session.pkl", "brain_credentials.json"}
         or name.endswith((".key", ".pem"))
     )

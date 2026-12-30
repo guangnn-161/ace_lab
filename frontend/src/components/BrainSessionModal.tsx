@@ -21,7 +21,12 @@ function isAllowedVerificationUrl(raw: string): boolean {
 export function BrainSessionModal({ close, connected }: { close: () => void; connected: () => void }) {
   const session = useStudio("session/status?passive=true");
   const login = useStudio("settings/login/status");
-  const saved = object(login.data).credentials_saved === true;
+  const loginData = object(login.data);
+  const saved = loginData.credentials_saved === true;
+  const emailHint = str(loginData.saved_email_hint);
+  const scheme = str(loginData.storage_scheme);
+  const [remember, setRemember] = useState(true);
+  const [hasTyped, setHasTyped] = useState(false);
   const [challenge, setChallenge] = useState<Row>();
   const [jobRunning, setJobRunning] = useState(false);
   const [message, setMessage] = useState("");
@@ -54,6 +59,7 @@ export function BrainSessionModal({ close, connected }: { close: () => void; con
 
   function clear() {
     form.current?.reset();
+    setHasTyped(false);
     creds.current = null;
     openedUrl.current = "";
     setChallenge(undefined);
@@ -61,6 +67,24 @@ export function BrainSessionModal({ close, connected }: { close: () => void; con
     setCopied(false);
     setMessage("");
     setError(undefined);
+  }
+
+  function trackInput() {
+    if (!form.current) return;
+    const fields = new FormData(form.current);
+    setHasTyped(Boolean(fields.get("email") || fields.get("password")));
+  }
+
+  async function forgetSaved() {
+    setBusy(true);
+    setError(undefined);
+    setMessage("");
+    try {
+      await studioPost("settings/login/forget", {});
+      login.refresh();
+    } catch (e) {
+      setError(e instanceof StudioError && e.code === "studio_offline" ? e : new Error("Could not forget saved credentials."));
+    } finally { setBusy(false); }
   }
 
   async function authenticate(force = false) {
@@ -79,15 +103,17 @@ export function BrainSessionModal({ close, connected }: { close: () => void; con
     setMessage("");
     setError(undefined);
     setCopied(false);
-    if (!force) form.current.reset();
+    form.current.reset();
+    setHasTyped(false);
     try {
       const ticket = challenge && str(challenge.auth_id) && num(challenge.revision) !== undefined
         ? { auth_id: challenge.auth_id, revision: challenge.revision } : {};
-      const beginBody: Record<string, unknown> = email ? { email, password } : {};
+      const beginBody: Record<string, unknown> = email ? { email, password, remember } : { remember };
       if (force) beginBody.force = true;
       const result = object(challenge
         ? await studioPost("settings/login/complete", ticket)
         : await studioPost("settings/login/begin", beginBody));
+      if (!result.job_running) creds.current = null;
       if (result.state === "done") {
         clear();
         connected();
@@ -108,6 +134,8 @@ export function BrainSessionModal({ close, connected }: { close: () => void; con
         setMessage("Sign-in failed or expired. Check your credentials and try again.");
       }
     } catch (e) {
+      creds.current = null;
+      setJobRunning(false);
       setError(e instanceof StudioError && e.code === "studio_offline" ? e : new Error("Unable to verify the BRAIN session."));
     } finally { setBusy(false); }
   }
@@ -119,8 +147,16 @@ export function BrainSessionModal({ close, connected }: { close: () => void; con
       {active && <p className="pass">Signed in · {str(object(session.data).remaining_human) || "Active"}</p>}
       {!challenge ? <>
         <p>{saved ? "Leave both fields blank to use saved credentials." : "Sign in to unlock live catalog and simulation."}</p>
-        <label>Email<input type="email" name="email" autoComplete="username" disabled={busy} /></label>
-        <label>Password<input type="password" name="password" autoComplete="current-password" disabled={busy} /></label>
+        {saved && <div className="row wrap">
+          <span className="grow">Saved: {emailHint || "account"} ({scheme === "dpapi" ? "Windows DPAPI encrypted" : "local 0600"})</span>
+          <button type="button" disabled={busy} onClick={() => void forgetSaved()}>Forget saved</button>
+        </div>}
+        <label>Email<input type="email" name="email" autoComplete="username" disabled={busy} onInput={trackInput} /></label>
+        <label>Password<input type="password" name="password" autoComplete="current-password" disabled={busy} onInput={trackInput} /></label>
+        <label className="row">
+          <input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} disabled={busy} />
+          <span>Remember credentials (encrypted locally)</span>
+        </label>
       </> : url ? <div className="stack">
         <div className="row wrap">
           <button type="button" className="primary grow" onClick={() => void openExternal(url)}>Open BRAIN verification ↗</button>
@@ -136,7 +172,10 @@ export function BrainSessionModal({ close, connected }: { close: () => void; con
         <button type="button" onClick={close}>Close</button>
         <button type="button" disabled={busy} onClick={clear}>Clear</button>
         {jobRunning && !challenge && <button type="button" disabled={busy} onClick={() => void authenticate(true)}>Sign in anyway</button>}
-        <button className="primary grow" disabled={busy}>{busy ? "Checking…" : challenge ? "Complete verification" : "Sign in to BRAIN"}</button>
+        <button className="primary grow" disabled={busy}>
+          {busy ? "Checking…" : challenge ? "Complete verification"
+            : saved && !hasTyped ? "Sign in with saved credentials" : "Sign in to BRAIN"}
+        </button>
       </div>
     </form>
   </dialog>;
