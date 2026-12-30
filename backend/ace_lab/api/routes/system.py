@@ -84,12 +84,17 @@ def healthz(request: Request) -> dict:
             ready = TABLES.keys() <= {row[0] for row in names}
     except sqlite3.Error:
         ready = False
+    try:
+        last_project_id = state.repo.kv_get("ui.last_project_id") if ready else None
+    except sqlite3.Error:
+        last_project_id = None
     return {
         "ok": ready,
         "version": __version__,
         "ace_lab_home": str(state.settings.home),
         "db_ready": ready,
         "katyusha_status": getattr(state, "katyusha_status", "unknown"),
+        "last_project_id": last_project_id,
     }
 
 

@@ -33,6 +33,7 @@ def update_view(request: Request, project_id: str, body: dict):
     state = request.app.state
     view = redact_obj(body, state.settings.katyusha_token)
     state.repo.kv_set(f"ui.view.{project_id}", view)
+    state.repo.kv_set("ui.last_project_id", project_id)
     return view
 
 

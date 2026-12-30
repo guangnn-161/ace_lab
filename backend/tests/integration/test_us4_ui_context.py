@@ -41,6 +41,17 @@ def test_ui_relay_round_trip_and_isolation(client, monkeypatch):
     assert dispatch_tool("ace_lab_ui_view", {}) == {"view": view}
 
 
+def test_health_remembers_last_project(client, tmp_path):
+    repo = client.app.state.repo
+    project_ids = [repo.create_project(name, tmp_path / name)["id"] for name in ("First", "Second")]
+    health_url = "/api/v1/healthz"
+    assert client.get(health_url).raise_for_status().json()["last_project_id"] is None
+
+    for pid in project_ids:
+        client.put(f"/api/v1/ui-context/{pid}/view", json={"route": "overview"}).raise_for_status()
+        assert client.get(health_url).raise_for_status().json()["last_project_id"] == pid
+
+
 def test_ui_unknown_project(client):
     url = "/api/v1/ui-context/missing"
     assert client.get(url).status_code == 404

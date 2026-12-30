@@ -15,7 +15,7 @@ export type ProviderCatalog = {
   models: ModelCatalogEntry[]; error: string | null;
 };
 export type ApiError = { error: { code: string; message: string; hint?: string | null }; trace_id?: string };
-export type Health = { ok: boolean; db_ready: boolean; version: string; ace_lab_home: string; katyusha_status: string };
+export type Health = { ok: boolean; db_ready: boolean; version: string; ace_lab_home: string; katyusha_status: string; last_project_id?: string | null };
 export type Routing = {
   tasks: Record<string, { agent: string; model: string; effort: string }>;
   roles: Record<string, string>;

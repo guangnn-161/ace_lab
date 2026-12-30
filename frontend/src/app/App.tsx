@@ -27,6 +27,22 @@ import { AutopilotView } from "../features/quant/AutopilotView";
 import { PortfolioOpsView } from "../features/quant/PortfolioOpsView";
 import { WorkspaceHubView } from "../features/quant/WorkspaceHubView";
 
+const LAST_PROJECT_KEY = "ace_lab.last_project_id";
+
+function readLastProjectId(): string {
+  try {
+    return window.localStorage.getItem(LAST_PROJECT_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeLastProjectId(id: string): void {
+  try {
+    window.localStorage.setItem(LAST_PROJECT_KEY, id);
+  } catch {}
+}
+
 function NoteSplit({ pid, revision }: { pid: string; revision: number }) {
   const path = "/projects/" + pid + "/notes";
   const notes = useResource<Note[]>(path, revision);
@@ -89,8 +105,16 @@ function Shell({ login, setLogin, reload }: { login: boolean; setLogin: (open: b
   const bridge = useOverview();
   const [feedback, setFeedback] = useState<{ pid: string; value: BridgeFeedback }>();
   const projects = useResource<Project[]>("/projects");
+  const [storedProjectId] = useState<string>(readLastProjectId);
   const [projectId, setProjectId] = useState("");
-  const pid = projectId || projects.data?.[0]?.id || "";
+  const restoredId = projects.data?.some(p => p.id === storedProjectId)
+    ? storedProjectId
+    : (health.data?.last_project_id && projects.data?.some(p => p.id === health.data?.last_project_id)
+      ? health.data.last_project_id
+      : "");
+  const readyToFallback = Boolean(restoredId || health.data !== undefined || health.error);
+  const pid = projectId || restoredId || (readyToFallback ? projects.data?.[0]?.id ?? "" : "");
+  useEffect(() => { if (pid) writeLastProjectId(pid); }, [pid]);
   const currentProject = useRef(pid);
   currentProject.current = pid;
   const project = projects.data?.find(p => p.id === pid);
@@ -164,6 +188,7 @@ function Shell({ login, setLogin, reload }: { login: boolean; setLogin: (open: b
     setWarning("");
   }
   function selectProject(id: string) {
+    if (id) writeLastProjectId(id);
     navigate("workspace", "projects");
     if (id !== pid) {
       currentProject.current = id;
