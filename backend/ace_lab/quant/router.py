@@ -78,7 +78,9 @@ class QuantEngine:
         self.hub.brain = self.brain
         self.rankings = RankingsService(self.db, self.catalog)
         self.sim = SimulationService(self.db, self.brain, self.jobs, self.catalog, self.rankings)
-        self.master_regular = MasterRegularService(self.db, self.brain, self.catalog)
+        self.master_regular = MasterRegularService(
+            self.db, self.brain, self.catalog, jobs=self.jobs, sim=self.sim
+        )
         self.master_super = MasterSuperService(self.db, self.brain, self.catalog)
         self.guards = GuardsOpsService(self.db, self.catalog, self.rankings, self.hub, self.jobs)
         self.app = self._build_app()
@@ -138,9 +140,9 @@ class QuantEngine:
         def capabilities():
             return {
                 "memetic_enabled": False,
-                "evolution_live_enabled": False,
-                "adaptive_search_enabled": False,
-                "campaign_live_enabled": False,
+                "evolution_live_enabled": True,
+                "adaptive_search_enabled": True,
+                "campaign_live_enabled": True,
                 "campaign_admission_enabled": True,
                 "telegram_enabled": False,
                 "campaign_service_configured": True,

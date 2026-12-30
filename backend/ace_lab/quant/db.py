@@ -3,6 +3,7 @@
 import json
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -188,6 +189,28 @@ CREATE TABLE IF NOT EXISTS mr_runs (
   CHECK(send_used<=send_cap AND catalog_used<=catalog_cap),
   CHECK(updated_at>=created_at),
   FOREIGN KEY(owner,id,config_version,strategy_id) REFERENCES mr_strategy_configs(owner,run_id,version,strategy_id) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS mr_rounds (
+  owner TEXT NOT NULL CHECK(length(trim(owner))>0),
+  id TEXT NOT NULL CHECK(length(trim(id))>0),
+  run_id TEXT NOT NULL CHECK(length(trim(run_id))>0),
+  round_no INTEGER NOT NULL CHECK(round_no>=1),
+  job_id TEXT NOT NULL DEFAULT '',
+  strategy_id TEXT NOT NULL CHECK(length(trim(strategy_id))>0),
+  state TEXT NOT NULL CHECK(state IN ('RUNNING','COMPLETED','PAUSED','STOPPED','WAITING_AUTH','FAILED')),
+  staged_count INTEGER NOT NULL DEFAULT 0 CHECK(staged_count>=0),
+  dispatched_count INTEGER NOT NULL DEFAULT 0 CHECK(dispatched_count>=0),
+  evaluated_count INTEGER NOT NULL DEFAULT 0 CHECK(evaluated_count>=0),
+  passed_count INTEGER NOT NULL DEFAULT 0 CHECK(passed_count>=0),
+  failed_count INTEGER NOT NULL DEFAULT 0 CHECK(failed_count>=0),
+  error_count INTEGER NOT NULL DEFAULT 0 CHECK(error_count>=0),
+  summary_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(summary_json)),
+  started_at INTEGER NOT NULL CHECK(started_at>=0),
+  finished_at INTEGER,
+  PRIMARY KEY(owner, id),
+  FOREIGN KEY(owner, run_id) REFERENCES mr_runs(owner, id) ON DELETE RESTRICT,
+  UNIQUE(owner, run_id, round_no)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS mr_run_scopes (
@@ -981,6 +1004,7 @@ TABLES = tuple(re.findall(r"^CREATE TABLE IF NOT EXISTS (\w+)", _SCHEMA, re.MULT
 class QuantDB:
     def __init__(self, path: Path):
         self.path = Path(path)
+        self._local = threading.local()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
             conn.executescript(_SCHEMA)
@@ -996,7 +1020,21 @@ class QuantDB:
                 )
 
     @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Share one write transaction with nested services on this worker thread."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._local.connection = conn
+            try:
+                yield conn
+            finally:
+                del self._local.connection
+
+    @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
+        if (current := getattr(self._local, "connection", None)) is not None:
+            yield current
+            return
         conn = sqlite3.connect(self.path, check_same_thread=False)
         try:
             conn.row_factory = sqlite3.Row

@@ -624,6 +624,99 @@ class BrainClient:
                     progress(len(results), len(expressions))
         return results
 
+    def simulate_batch_detailed(
+        self,
+        expressions: Sequence[str],
+        settings: Row,
+        *,
+        batch_size: int = 10,
+        on_item: Callable[[Row, int, int], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> list[Row]:
+        exprs = [str(e).strip() for e in expressions if str(e).strip()]
+        total = len(exprs)
+        chunk_sz = max(1, min(int(batch_size), 10))
+        results: list[Row] = []
+        completed = 0
+        failures = {"ERROR", "FAIL", "CANCELLED"}
+
+        def _emit(item: Row) -> None:
+            nonlocal completed
+            results.append(item)
+            completed += 1
+            if on_item:
+                on_item(item, completed, total)
+
+        def _error(expr: str, error: str, raw: Row) -> None:
+            _emit({"ok": False, "expression": expr, "alpha_id": None, "error": error, "raw": raw})
+
+        def _poll_sim(client, path, should_cancel) -> Row:
+            for _ in range(240):
+                result = self._request("GET", path, client=client, should_cancel=should_cancel).json()
+                if (str(result.get("status")).upper() in failures
+                        or result.get("alpha") or result.get("children")):
+                    return result
+                time.sleep(1)
+            raise TimeoutError("Simulation did not finish")
+
+        def _run_chunk(chunk: list[str]) -> None:
+            if should_cancel and should_cancel():
+                raise CancelledError()
+            client = self._client
+            batch = [{"type": "REGULAR", "settings": settings, "regular": expr} for expr in chunk]
+            try:
+                response = self._request(
+                    "POST", "/simulations", client=client, should_cancel=should_cancel,
+                    json=batch[0] if len(batch) == 1 else batch,
+                )
+            except (SessionExpired, CancelledError):
+                raise
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                if not 400 <= code < 500:
+                    raise
+                if len(chunk) == 1:
+                    _error(chunk[0], f"HTTP_{code}", {})
+                else:
+                    for expr in chunk:
+                        _run_chunk([expr])
+                return
+
+            if delay := _retry(response):
+                time.sleep(delay)
+            location = response.headers.get("Location")
+            if not location:
+                for expr in chunk:
+                    _error(expr, "MISSING_LOCATION", {})
+                return
+            parent = _poll_sim(client, urljoin(str(response.url), location), should_cancel)
+            children = parent.get("children") or []
+            for index, expr in enumerate(chunk):
+                if index < len(children):
+                    child = str(children[index])
+                    path = child if child.startswith("/") else f"/simulations/{child}"
+                    sim_res = _poll_sim(client, path, should_cancel)
+                elif not children and (index == 0 or not parent.get("alpha")):
+                    sim_res = parent
+                else:
+                    _error(expr, "MISSING_CHILD", {})
+                    continue
+                status = str(sim_res.get("status") or "").upper()
+                alpha_id = sim_res.get("alpha")
+                if status in failures or not alpha_id:
+                    _error(expr, str(sim_res.get("message") or status or "SIM_ERROR"), sim_res)
+                    continue
+                raw = self._request(
+                    "GET", f"/alphas/{quote(str(alpha_id), safe='')}",
+                    client=client, should_cancel=should_cancel,
+                ).json()
+                _emit({"ok": True, "expression": expr, "alpha_id": str(alpha_id),
+                       "error": None, "raw": raw})
+
+        for start in range(0, total, chunk_sz):
+            _run_chunk(exprs[start : start + chunk_sz])
+        return results
+
     def list_user_alphas(
         self,
         status: str,

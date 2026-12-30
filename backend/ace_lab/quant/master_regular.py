@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
+from collections import defaultdict, deque
+from concurrent.futures import CancelledError
 from typing import Any
 from uuid import uuid4
 
-from .brain import BrainClient
+from .brain import BrainClient, Row, SessionExpired
 from .catalog import CatalogService
 from .db import QuantDB
 from .fastexpr import cluster_signature
+from .jobs import JobRunner
+from .simulate import SimulationService, _extract_checks, _extract_metric, _normalize_sim_settings
 
 STRATEGIES: list[dict[str, Any]] = [
     {"id": "staged_batch", "name": "Staged Batch", "family": "queue", "params_schema": {}},
@@ -43,10 +48,19 @@ def _now() -> int:
 
 
 class MasterRegularService:
-    def __init__(self, db: QuantDB, brain: BrainClient, catalog: CatalogService):
+    def __init__(
+        self, db: QuantDB, brain: BrainClient, catalog: CatalogService,
+        jobs: JobRunner | None = None, sim: SimulationService | None = None,
+    ):
         self.db = db
         self.brain = brain
         self.catalog = catalog
+        self.jobs = jobs
+        self.sim = sim
+        self._lock = threading.Lock()
+        self._active_jobs: dict[str, str] = {}
+        self._stop_intent: dict[str, str] = {}
+        self._started: set[str] = set()
 
     def _owner(self) -> str:
         ident = self.brain.verified_identity()
@@ -110,7 +124,7 @@ class MasterRegularService:
         rid = f"mr_{uuid4().hex[:12]}"
         now = _now()
         track = str(draft.get("track") or "REGULAR").upper()
-        send_cap = int(draft.get("send_cap") or 20)
+        send_cap = int(draft["send_cap"] if draft.get("send_cap") is not None else 20)
         catalog_cap = int(draft.get("catalog_cap") or 10)
         policy = draft.get("policy") or draft.get("params") or {}
         project_ref = str(draft.get("project_ref") or "ace-lab")
@@ -259,8 +273,12 @@ class MasterRegularService:
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM mr_evaluations ORDER BY observed_at DESC LIMIT ?",
-                    (max(1, min(int(limit), 500)),),
+                    """SELECT e.*, c.expression, s.region, s.delay, s.universe, s.instrument
+                    FROM mr_evaluations e
+                    JOIN mr_candidates c ON c.owner=e.owner AND c.id=e.candidate_id
+                    JOIN mr_run_scopes s ON s.owner=e.owner AND s.id=e.scope_id
+                    WHERE s.run_id=? ORDER BY e.observed_at DESC LIMIT ?""",
+                    (run_id, max(1, min(int(limit), 500))),
                 )
             ]
         return {"items": rows, "evaluations": rows, "next_cursor": None}
@@ -281,7 +299,7 @@ class MasterRegularService:
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM mr_transitions WHERE run_id = ? ORDER BY created_at DESC LIMIT 100",
+                    "SELECT * FROM mr_rounds WHERE run_id = ? ORDER BY round_no DESC LIMIT 100",
                     (run_id,),
                 )
             ]
@@ -346,6 +364,9 @@ class MasterRegularService:
         return resp
 
     def control(self, action: str, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if action in {"start", "resume", "pause", "stop"}:
+            with self._lock:
+                return self._control_round(action, run_id, payload)
         now = _now()
         with self.db.connect() as conn:
             if action == "switch_strategy":
@@ -365,3 +386,213 @@ class MasterRegularService:
                 resp = {"run_id": run_id, "revision": rev, "state": new_state, "action": action}
             self._log_tx(conn, owner, run_id, str(payload.get("request_id") or uuid4().hex), action, rev, payload, resp, now)
         return resp
+
+    def _control_round(self, action: str, run_id: str, payload: Row) -> Row:
+        state = _STATES_BY_CONTROL[action]
+        active = self._active_jobs.get(run_id)
+        launch = state == "RUNNING" and self.jobs is not None and self.sim is not None
+        with self.db.transaction() as conn:
+            if state == "RUNNING" and active:
+                rev = conn.execute("SELECT revision FROM mr_runs WHERE id=?", (run_id,)).fetchone()[0]
+                return {"run_id": run_id, "revision": rev, "state": state, "action": action,
+                        "job_id": active, "already_running": True}
+            owner, rev = self._bump(conn, run_id, payload.get("expected_revision"), state=state)
+            resp = {"run_id": run_id, "revision": rev, "state": state, "action": action}
+            if launch:
+                round_no = conn.execute(
+                    "SELECT coalesce(max(round_no),0)+1 FROM mr_rounds WHERE owner=? AND run_id=?",
+                    (owner, run_id),
+                ).fetchone()[0]
+                round_id = f"rd_{uuid4().hex[:12]}"
+                conn.execute(
+                    """INSERT INTO mr_rounds(owner,id,run_id,round_no,strategy_id,state,started_at)
+                    SELECT owner,?,id,?,strategy_id,'RUNNING',? FROM mr_runs WHERE owner=? AND id=?""",
+                    (round_id, round_no, _now(), owner, run_id),
+                )
+                resp["round_no"] = round_no
+            elif state != "RUNNING":
+                resp["cancelled_job_id"] = active
+                # Persist cancellation before JobRunner publishes its terminal snapshot.
+                # A queued job may never enter the callable at all.
+                if active:
+                    conn.execute(
+                        "UPDATE mr_rounds SET state=?,finished_at=? WHERE owner=? AND job_id=?",
+                        (state, _now(), owner, active),
+                    )
+            self._log_tx(conn, owner, run_id, str(payload.get("request_id") or uuid4().hex),
+                         action, rev, payload, resp, _now())
+
+        if state != "RUNNING":
+            if active and self.jobs is not None:
+                self._stop_intent[run_id] = state
+                self.jobs.cancel(active)
+                if active not in self._started:
+                    self._active_jobs.pop(run_id, None)
+                    self._stop_intent.pop(run_id, None)
+            return resp
+        self._stop_intent.pop(run_id, None)
+        if not launch:
+            return resp
+
+        def task(progress, should_cancel):
+            # control holds the lock until both the job ID and its round are durable.
+            with self._lock:
+                if self._active_jobs.get(run_id) != job_id:
+                    return {}
+                self._started.add(job_id)
+            return self._run_round(owner, run_id, round_id, round_no, job_id, progress, should_cancel)
+
+        try:
+            job_id = self.jobs.submit("master-regular-run", task)
+            with self.db.connect() as conn:
+                conn.execute("UPDATE mr_rounds SET job_id=? WHERE owner=? AND id=?", (job_id, owner, round_id))
+            self._active_jobs[run_id] = job_id
+        except Exception:
+            with self.db.connect() as conn:
+                conn.execute("UPDATE mr_rounds SET state='FAILED',finished_at=? WHERE owner=? AND id=?",
+                             (_now(), owner, round_id))
+                self._bump(conn, run_id, state="PAUSED")
+            raise
+        return {**resp, "job_id": job_id}
+
+    def _run_round(
+        self, owner: str, run_id: str, round_id: str, round_no: int, job_id: str, progress, should_cancel,
+    ) -> Row:
+        summary = {"run_id": run_id, "round_no": round_no, "count": 0, "passed": 0,
+                   "failed": 0, "errors": 0, "results": []}
+        round_state = "FAILED"
+        try:
+            with self.db.connect() as conn:
+                run = conn.execute("SELECT * FROM mr_runs WHERE owner=? AND id=?", (owner, run_id)).fetchone()
+                summary.update(project_ref=run["project_ref"], send_used=run["send_used"], send_cap=run["send_cap"])
+                scopes = {s["id"]: s for s in conn.execute(
+                    "SELECT * FROM mr_run_scopes WHERE owner=? AND run_id=?", (owner, run_id),
+                )}
+                staged = conn.execute(
+                    """SELECT rc.id,rc.scope_id,rc.candidate_id,c.expression
+                    FROM mr_run_candidates rc JOIN mr_candidates c ON c.owner=rc.owner AND c.id=rc.candidate_id
+                    WHERE rc.owner=? AND rc.run_id=? AND rc.state='STAGED' ORDER BY rc.added_at,rc.id""",
+                    (owner, run_id),
+                ).fetchall()
+                conn.execute("UPDATE mr_rounds SET staged_count=?,job_id=? WHERE owner=? AND id=?",
+                             (len(staged), job_id, owner, round_id))
+
+            selected = staged[:max(0, run["send_cap"] - run["send_used"])]
+            total = len(selected)
+            groups = defaultdict(list)
+            for candidate in selected:
+                groups[candidate["scope_id"]].append(candidate)
+
+            def report(message):
+                progress(
+                    done=summary["count"], total=total, message=f"Round {round_no} ({region}): {message}",
+                    checkpoint={key: summary[key] for key in (
+                        "run_id", "round_no", "project_ref", "passed", "failed", "errors",
+                    )} | {"region": region},
+                )
+
+            def on_item(item, _done, _total):
+                cand = by_expression[item["expression"]].popleft()
+                self._record_item(owner, round_id, job_id, cand, item, summary)
+                report(f"{summary['count']}/{total} · {summary['passed']} PASS · {summary['errors']} ERR")
+
+            for scope_id, group in groups.items():
+                if should_cancel():
+                    raise CancelledError()
+                scope = scopes[scope_id]
+                region = scope["region"]
+                report(f"dispatching {len(group)} candidate(s)")
+                settings = _normalize_sim_settings({
+                    **json.loads(scope["settings_json"]),
+                    **{key: scope[key] for key in ("instrument", "region", "delay", "universe")},
+                })
+                by_expression = defaultdict(deque)
+                for cand in group:
+                    by_expression[cand["expression"]].append(cand)
+                self.brain.simulate_batch_detailed(
+                    [c["expression"] for c in group], settings, on_item=on_item, should_cancel=should_cancel,
+                )
+            round_state = "COMPLETED"
+        except SessionExpired:
+            round_state = "WAITING_AUTH"
+        except CancelledError:
+            round_state = "PAUSED"
+        finally:
+            with self._lock:
+                try:
+                    if round_state == "PAUSED" or should_cancel():
+                        round_state = self._stop_intent.get(run_id, "PAUSED")
+                    self._finish_round(owner, round_id, round_state, summary)
+                finally:
+                    self._started.discard(job_id)
+                    if self._active_jobs.get(run_id) == job_id:
+                        self._active_jobs.pop(run_id)
+                        self._stop_intent.pop(run_id, None)
+        return summary
+
+    def _record_item(self, owner: str, round_id: str, job_id: str, cand, item: Row, summary: Row) -> None:
+        now = _now()
+        round_no = summary["round_no"]
+        with self.db.transaction() as conn:
+            metrics = {}
+            if item["ok"] and item["raw"]:
+                _, passed, metrics = self.sim._upsert_alpha(item["raw"], owner)
+            if metrics:
+                checks = _extract_checks(item["raw"])
+                for key in ("returns", "drawdown"):
+                    metrics[key] = _extract_metric(item["raw"], key)
+                status = "PASS" if passed else "FAIL"
+                digest = _hash(item["raw"])
+                conn.execute("UPDATE mr_run_candidates SET state='EVALUATED' WHERE owner=? AND id=?",
+                             (owner, cand["id"]))
+            else:
+                status = "ERROR"
+                error = str(item.get("error") or "SIM_ERROR")
+                checks = [{"name": "SIM_ERROR", "result": "FAIL", "message": error}]
+                digest = _hash([item.get("error"), cand["candidate_id"], round_no])
+                conn.execute(
+                    "UPDATE mr_run_candidates SET state='QUARANTINED',reasons_json=? WHERE owner=? AND id=?",
+                    (json.dumps([error]), owner, cand["id"]),
+                )
+            conn.execute(
+                """INSERT INTO mr_evaluations(owner,id,candidate_id,scope_id,trial_key,attempt_key,
+                alpha_id,status,partition,metrics_json,checks_json,payload_hash,observed_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (owner, f"ev_{uuid4().hex[:12]}", cand["candidate_id"], cand["scope_id"],
+                 f"r{round_no}", f"j{job_id[:8]}", metrics.get("alpha_id"), status,
+                 "FINAL" if metrics else "UNKNOWN", json.dumps(metrics), json.dumps(checks), digest, now),
+            )
+            used = min(summary["send_cap"], summary["send_used"] + 1)
+            conn.execute("UPDATE mr_runs SET send_used=?,updated_at=? WHERE owner=? AND id=?",
+                         (used, now, owner, summary["run_id"]))
+            conn.execute(
+                """UPDATE mr_rounds SET dispatched_count=dispatched_count+1,evaluated_count=evaluated_count+1,
+                passed_count=passed_count+?,failed_count=failed_count+?,error_count=error_count+?
+                WHERE owner=? AND id=?""",
+                (status == "PASS", status == "FAIL", status == "ERROR", owner, round_id),
+            )
+        summary["send_used"] = used
+        summary["count"] += 1
+        summary[{"PASS": "passed", "FAIL": "failed", "ERROR": "errors"}[status]] += 1
+        if metrics:
+            summary["results"].append(metrics)
+
+    def _finish_round(self, owner: str, round_id: str, state: str, summary: Row) -> None:
+        run_id = summary["run_id"]
+        now = _now()
+        final = state
+        if state == "FAILED" or (state == "COMPLETED" and summary["send_used"] < summary["send_cap"]):
+            final = "PAUSED"
+        summary["final_state"] = final
+        payload = json.dumps(summary)
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE mr_rounds SET state=?,summary_json=?,finished_at=? WHERE owner=? AND id=?",
+                         (state, payload, now, owner, round_id))
+            _, rev = self._bump(conn, run_id, state=final)
+            conn.execute(
+                """INSERT INTO mr_evidence(owner,id,run_id,kind,digest,payload_json,recorded_at)
+                VALUES (?,?,?,'round_summary',?,?,?)""",
+                (owner, f"evid_{uuid4().hex[:12]}", run_id, _hash(summary), payload, now),
+            )
+            self._log_tx(conn, owner, run_id, uuid4().hex, f"round_{state.lower()}", rev,
+                         {"round_id": round_id}, summary, now)

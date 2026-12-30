@@ -117,6 +117,29 @@ def _kv_key(project_id: str) -> str:
     return "missions.project." + project_id
 
 
+def _object(raw: Any) -> Row:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _round_prompt(mission: Row, result: Row) -> str:
+    return (
+        f"[Mission {mission['id']} · cycle {mission['cycle']}/{mission['max_cycles']}] "
+        f"Master Regular run_id={result['run_id']}, round_no={result.get('round_no')}, "
+        f"passed={result.get('passed')}, failed={result.get('failed')}, errors={result.get('errors')}, "
+        f"send_used/send_cap={result.get('send_used')}/{result.get('send_cap')}. "
+        "Inspect ace_lab_master_evaluations and ace_lab_alpha_leaderboard. Check whether the "
+        "mission target is met. If unmet and budget remains, evolve and stage the next round, "
+        "then propose ace_lab_master_propose_resume through Approvals. "
+        "ZERO_AUTO_SUBMIT — never submit, dispatch or confirm directly."
+    )
+
+
 def _default_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
     raw = scope if isinstance(scope, dict) else {}
     return {
@@ -182,11 +205,12 @@ def _continuation(mission: Row, row: Row, action: str) -> str:
 class MissionService:
     """Coordinate full AI research workflows via dedicated threads and human-gated approvals."""
 
-    def __init__(self, repo: LabRepository, workspace, supervisor, events) -> None:
+    def __init__(self, repo: LabRepository, workspace, supervisor, events, *, receipt=None) -> None:
         self.repo = repo
         self.workspace = workspace
         self.supervisor = supervisor
         self.events = events
+        self._receipt = receipt
 
     def list_blueprints(self) -> list[dict[str, Any]]:
         return [dict(b) for b in MISSION_BLUEPRINTS]
@@ -544,7 +568,18 @@ class MissionService:
                     "SELECT id,kind,status,payload_json FROM pending_writes WHERE thread_id=? "
                     "AND (status='pending' OR kind='submission_proposal')", (tid,),
                 ).fetchall()
-                if action == "dispatch_review_batch":
+                resp = {}
+                if row["kind"] == "master_proposal" and isinstance(receipt, dict):
+                    resp = receipt.get("response") if isinstance(receipt.get("response"), dict) else {}
+                    if resp.get("run_id"):
+                        mission["active_run_id"] = resp["run_id"]
+                if action in {"start", "resume"} and resp.get("job_id"):
+                    # A fast (including empty) round may finish before its receipt arrives.
+                    if mission.get("last_completed_job_id") == resp["job_id"]:
+                        return
+                    _record(mission, "waiting_for_sim_job",
+                            f"Waiting for Master Regular job {resp['job_id']} ({resp.get('run_id')}).")
+                elif action == "dispatch_review_batch":
                     _record(
                         mission, "submission_dispatched",
                         "Final submission batch approved — auto-orchestrator complete (ZERO_AUTO_SUBMIT).",
@@ -573,6 +608,100 @@ class MissionService:
                 daemon=True,
                 name=f"mission-auto-{mission['id'][:8]}",
             ).start()
+
+    def _job_matches(self, run_id: str, project_ref: str | None) -> list[tuple[str, str]]:
+        direct, fallback = [], []
+        with self.repo.connection() as db:
+            for row in db.execute("SELECT value_json FROM kv WHERE key LIKE 'missions.project.%'"):
+                for mission in json.loads(row[0]):
+                    pid, tid = mission["project_id"], mission["thread_id"]
+                    if mission.get("active_run_id") == run_id:
+                        direct.append((pid, tid))
+                        continue
+                    _orchestration_defaults(mission)
+                    writes = db.execute(
+                        "SELECT * FROM pending_writes WHERE thread_id=? "
+                        "AND kind IN ('master_proposal','submission_proposal')", (tid,)
+                    ).fetchall()
+                    for write in writes:
+                        if write["kind"] != "master_proposal":
+                            continue
+                        payload = _object(write["payload_json"])
+                        rid = payload.get("run_id") or _object(payload.get("params")).get("run_id")
+                        if not rid and self._receipt:
+                            receipt = self._receipt(dict(write)) or {}
+                            rid = _object(receipt.get("response")).get("run_id")
+                        if rid == run_id:
+                            direct.append((pid, tid))
+                            break
+                    else:
+                        if (pid == project_ref and mission.get("target_view") == "master"
+                                and not mission.get("paused") and mission.get("phase") != "completed"
+                                and mission.get("status") != "completed" and not _dispatched(mission, writes)):
+                            fallback.append((pid, tid))
+        return direct or fallback
+
+    def on_job_completed(self, job: Row, *, auto_approve=None) -> None:
+        status = str(job.get("status") or "").upper()
+        if job.get("kind") != "master-regular-run" or status not in {"COMPLETED", "FAILED", "CANCELLED"}:
+            return
+        result = _object(job.get("result_json"))
+        meta = _object(_object(job.get("checkpoint_json")).get("meta"))
+        run_id = result.get("run_id") or meta.get("run_id")
+        project_ref = result.get("project_ref") or meta.get("project_ref")
+        job_id = str(job.get("id") or "")
+        if not run_id or not job_id:
+            return
+        final = result.get("final_state")
+        detail = f"Master Regular job {job_id} ({run_id}) finished with {final or status}."
+        for pid, tid in self._job_matches(run_id, project_ref):
+            # AutoApproveService takes its policy lock before opening a write transaction.
+            blocked = (
+                auto_approve is not None and status == "COMPLETED"
+                and final not in {"WAITING_AUTH", "STOPPED"}
+                and auto_approve.get_state(pid)["policy"]["kill_switch"]
+            )
+            resume = False
+            with self.repo.connection(write=True) as db:
+                items = self._load_locked(db, pid)
+                mission = next((m for m in items if m["thread_id"] == tid), None)
+                if not mission or mission.get("last_completed_job_id") == job_id:
+                    continue
+                _orchestration_defaults(mission)
+                writes = db.execute(
+                    "SELECT kind,status,payload_json FROM pending_writes WHERE thread_id=? AND kind='submission_proposal'",
+                    (tid,),
+                ).fetchall()
+                mission.update(last_completed_job_id=job_id, active_run_id=run_id)
+                if status == "FAILED" or final == "WAITING_AUTH":
+                    mission["paused"] = True
+                    _record(mission, "job_failed_paused", detail)
+                elif status == "CANCELLED" or final == "STOPPED":
+                    _record(mission, "job_cancelled", detail)
+                elif not mission["auto_orchestrate"] or mission["paused"]:
+                    _record(mission, "job_completed_manual", detail)
+                elif blocked:
+                    mission["paused"] = True
+                    _record(mission, "kill_switch_blocked", detail)
+                elif _dispatched(mission, writes):
+                    continue
+                elif int(mission["cycle"]) >= int(mission["max_cycles"]):
+                    mission["paused"] = True
+                    _record(mission, "max_cycles_reached", detail)
+                elif self.supervisor.get_thread(tid)["status"] == "running":
+                    _record(mission, "job_completed_thread_busy", detail)
+                else:
+                    mission["cycle"] = int(mission["cycle"]) + 1
+                    _record(mission, "auto_resumed_after_job", detail)
+                    resume = True
+                self._save_locked(db, pid, items)
+            self._publish_update(mission)
+            if resume:
+                threading.Thread(
+                    target=self._run_turn,
+                    args=(pid, mission["id"], tid, _round_prompt(mission, {**meta, **result, "run_id": run_id})),
+                    daemon=True, name=f"mission-job-{mission['id'][:8]}",
+                ).start()
 
     def _find(self, project_id: str, mission_id: str) -> dict[str, Any]:
         self.workspace.get_project(project_id)

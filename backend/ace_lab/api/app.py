@@ -191,12 +191,19 @@ def build_services(settings: Settings, *, relay: bool = False, transport=None) -
         skills=state.skills,
     )
     state.splits = SplitOrchestrator(state.supervisor)
-    state.missions = MissionService(state.repo, state.workspace, state.supervisor, state.events)
+    state.missions = MissionService(
+        state.repo, state.workspace, state.supervisor, state.events, receipt=state.pending.receipt
+    )
     state.pending.on_resolved = state.missions.on_pending_resolved
     if state.quant is not None:
         def publish_job(job: dict) -> None:
             fields = ("id", "kind", "status", "done", "total", "percent")
             state.events.publish_sync("job.updated", {key: job[key] for key in fields})
+            if str(job.get("status") or "").upper() in {"COMPLETED", "FAILED", "CANCELLED"}:
+                try:
+                    state.missions.on_job_completed(job, auto_approve=state.auto_approve)
+                except Exception:  # noqa: BLE001 - isolate mission observers from job updates
+                    logging.getLogger(__name__).warning("Mission update failed for job %s", job["id"])
 
         state.quant.jobs.on_update = publish_job
     return state
