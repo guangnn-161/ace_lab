@@ -110,7 +110,7 @@ def test_master_hub_confirmation_token_and_rpc(tmp_path):
         with httpx.Client(transport=eng.sync_transport(), base_url="http://quant.local") as c:
             assert len(c.get("/api/master-regular/strategies").json()["strategies"]) == 7
             mr = c.post("/api/master-regular/runs", json={"request_id": "r1", "draft": {"region": "USA", "strategy_id": "staged_batch"}}).json()
-            stg = c.post(f"/api/master-regular/runs/{mr['run_id']}/candidates", json={"request_id": "r2", "expected_revision": 1, "expressions": ["rank(close)"], "scope_ids": []}).json()
+            stg = c.post(f"/api/master-regular/runs/{mr['run_id']}/candidates", json={"request_id": "r2", "expected_revision": 1, "expressions": ["rank(close)"], "scope_ids": [], "allow_duplicates": True}).json()
             assert stg["staged"] == 1
             assert c.get(f"/api/master-regular/runs/{mr['run_id']}/candidates").json()["candidates"][0]["expression"] == "rank(close)"
             assert len(c.get("/api/master-super/vocab").json()["selection_attributes"]) > 5

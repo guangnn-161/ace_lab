@@ -6,17 +6,20 @@ import hashlib
 import json
 import threading
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from concurrent.futures import CancelledError
+from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
 from .brain import BrainClient, Row, SessionExpired
 from .catalog import CatalogService
 from .db import QuantDB
-from .fastexpr import cluster_signature
+from .formula_search import FormulaSearch, FormulaSpec
 from .jobs import JobRunner
-from .simulate import SimulationService, _extract_checks, _extract_metric, _normalize_sim_settings
+from .simulate import SimulationService, _extract_checks, _extract_metric
+from .trial_ledger import TrialLedger, canonical_settings_hash, scope_settings
+from .typed_ast import canonical_ast_hash, core_hash
 
 STRATEGIES: list[dict[str, Any]] = [
     {"id": "staged_batch", "name": "Staged Batch", "family": "queue", "params_schema": {}},
@@ -57,6 +60,7 @@ class MasterRegularService:
         self.catalog = catalog
         self.jobs = jobs
         self.sim = sim
+        self.ledger = TrialLedger(db)
         self._lock = threading.Lock()
         self._active_jobs: dict[str, str] = {}
         self._stop_intent: dict[str, str] = {}
@@ -211,37 +215,74 @@ class MasterRegularService:
             ]
         return {"items": rows, "candidates": rows, "next_cursor": None}
 
-    def stage_candidates(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        expressions = [str(e).strip() for e in (payload.get("expressions") or []) if str(e).strip()]
-        scope_ids = list(payload.get("scope_ids") or [])
-        now = _now()
-        added = []
-        with self.db.connect() as conn:
+    @staticmethod
+    def _scopes(run, payload):
+        ids = set(payload.get("scope_ids") or run["scope_ids"])
+        if ids - set(run["scope_ids"]):
+            raise ValueError("Unknown run scope")
+        return [s for s in run["scopes"] if s["id"] in ids]
+
+    def stage_candidates(self, run_id: str, payload: Row, *, allow_duplicates: bool = False) -> Row:
+        run = self.get_run(run_id)
+        scopes = self._scopes(run, payload)
+        items = [{"expression": str(e).strip(), "scope_id": s["id"], "settings": scope_settings(s)}
+                 for e in payload.get("expressions") or [] if str(e).strip() for s in scopes]
+        self.ledger.seed_from_history(run["owner"])
+        return self._stage(run, payload, items, allow_duplicates or payload.get("allow_duplicates") is True)
+
+    def _stage(self, run, payload, items, allow_duplicates):
+        now, run_id = _now(), run["id"]
+        added, accepted = [], []
+        with self.db.transaction() as conn:
             owner, rev = self._bump(conn, run_id, payload.get("expected_revision"))
-            if not scope_ids:
-                scope_ids = [r[0] for r in conn.execute("SELECT id FROM mr_run_scopes WHERE run_id = ?", (run_id,))]
-            for expr in expressions:
-                kh = _hash(expr)
-                ch = cluster_signature(expr, "ALL", 1, "REGULAR")
-                existing = conn.execute("SELECT id FROM mr_candidates WHERE key_hash = ?", (kh,)).fetchone()
-                cid = existing[0] if existing else f"cand_{uuid4().hex[:12]}"
-                if not existing:
+            seen = self.ledger.known_trials(owner)
+            scope_keys = {s["id"]: canonical_settings_hash(scope_settings(s)) for s in conn.execute(
+                "SELECT * FROM mr_run_scopes WHERE owner=? AND run_id=?", (owner, run_id))}
+            scopes = {key: sid for sid, key in scope_keys.items()}
+            for item in items:
+                expr, settings = item["expression"], item["settings"]
+                kh, sh = canonical_ast_hash(expr), canonical_settings_hash(settings)
+                if (kh, sh) in seen and not allow_duplicates:
+                    continue
+                seen.add((kh, sh))
+                if sh not in scopes:
+                    # A tuned trial needs a real scope so dispatch and historical replay agree.
+                    scopes[sh] = f"sc_{uuid4().hex[:10]}"
+                    conn.execute("""
+                        INSERT INTO mr_run_scopes(owner,id,run_id,instrument,region,delay,universe,
+                            settings_json,scope_hash) VALUES (?,?,?,?,?,?,?,?,?)
+                    """, (owner, scopes[sh], run_id, settings["instrumentType"], settings["region"],
+                          settings["delay"], settings["universe"], json.dumps(settings), sh))
+                sid = item["scope_id"] if scope_keys[item["scope_id"]] == sh else scopes[sh]
+                existing = conn.execute(
+                    "SELECT id FROM mr_candidates WHERE owner=? AND key_version='v2' AND key_hash=?",
+                    (owner, kh),
+                ).fetchone()
+                if existing and not allow_duplicates:
+                    cid = existing[0]
+                else:
+                    cid = f"cand_{uuid4().hex[:12]}"
                     conn.execute(
-                        "INSERT INTO mr_candidates(owner, id, expression, canonical, key_version, key_hash, core_hash, created_at) "
-                        "VALUES (?,?,?,?,'v1',?,?,?)",
-                        (owner, cid, expr, expr, kh, ch, now),
+                        "INSERT INTO mr_candidates(owner,id,expression,canonical,key_version,key_hash,core_hash,created_at) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
+                        (owner, cid, expr, expr, cid if allow_duplicates else "v2", kh, core_hash(expr), now),
                     )
-                for sid in scope_ids:
-                    rc_id = f"rc_{uuid4().hex[:12]}"
-                    conn.execute(
-                        "INSERT OR IGNORE INTO mr_run_candidates(owner, id, run_id, scope_id, candidate_id, state, reasons_json, added_at) "
-                        "VALUES (?,?,?,?,?,'STAGED','[]',?)",
-                        (owner, rc_id, run_id, sid, cid, now),
-                    )
-                    added.append(rc_id)
-            resp = {"run_id": run_id, "revision": rev, "staged": len(added), "candidate_ids": added}
-            self._log_tx(conn, owner, run_id, str(payload.get("request_id") or uuid4().hex), "stage_candidates", rev, payload, resp, now)
-        return resp
+                tags = [item.get("strategy", "manual")]
+                if allow_duplicates:
+                    tags.append("allow_duplicates")
+                rc_id = f"rc_{uuid4().hex[:12]}"
+                conn.execute(
+                    "INSERT INTO mr_run_candidates(owner,id,run_id,scope_id,candidate_id,state,reasons_json,added_at) "
+                    "VALUES (?,?,?,?,?,'STAGED',?,?)",
+                    (owner, rc_id, run_id, sid, cid, json.dumps(tags), now),
+                )
+                added.append(rc_id)
+                accepted.append({**item, "scope_id": sid})
+            resp = {"run_id": run_id, "revision": rev, "staged": len(added), "staged_count": len(added),
+                    "candidate_ids": added, "skipped_duplicates": len(items) - len(added)}
+            self._log_tx(conn, owner, run_id, str(payload.get("request_id") or uuid4().hex),
+                         "stage_candidates", rev, payload, resp, now)
+        return {**resp, "items": accepted}
 
     def import_history(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         dry_run = bool(payload.get("dry_run", False))
@@ -316,20 +357,32 @@ class MasterRegularService:
             ]
         return {"items": rows, "evidence": rows, "next_cursor": None}
 
-    def feed(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        field_ids = list(payload.get("field_ids") or [])
-        exprs = [f"rank(ts_zscore({f}, 22))" for f in field_ids[:20]]
+    def feed(self, run_id: str, payload: Row) -> Row:
+        run = self.get_run(run_id)
+        scopes = self._scopes(run, payload)
+        spec = FormulaSpec.from_dict(payload.get("spec", {}))
+        for key in ("dataset_ids", "field_ids"):
+            if payload.get(key):
+                pinned = payload[key]
+                if getattr(spec, key):
+                    pinned = [x for x in pinned if x in getattr(spec, key)]
+                    if not pinned:
+                        raise ValueError(f"Conflicting {key}")
+                spec = replace(spec, **{key: pinned})
+        allow = payload.get("allow_duplicates") is True
+        search = FormulaSearch(self.catalog, self.ledger, run, spec, allow_duplicates=allow)
+        items = search.generate(scopes)
         if payload.get("preview"):
-            return {"run_id": run_id, "preview": True, "expressions": exprs}
-        return self.stage_candidates(
-            run_id,
-            {
-                "request_id": payload.get("request_id") or uuid4().hex,
-                "expected_revision": payload.get("expected_revision"),
-                "expressions": exprs,
-                "scope_ids": payload.get("scope_ids") or [],
-            },
-        )
+            resp = {"run_id": run_id, "revision": run["revision"], "preview": True,
+                    "expressions": [r["expression"] for r in items], "staged_count": 0,
+                    "items": items, "skipped_duplicates": 0}
+        else:
+            resp = self._stage(run, payload, items, allow)
+        resp["skipped_duplicates"] += len(search.skipped)
+        for name in ("strategy", "family", "dataset"):
+            key = "dataset_id" if name == "dataset" else name
+            resp["by_" + name] = dict(Counter(r[key] for r in resp["items"]))
+        return resp
 
     def preflight(self, run_id: str, selection: dict[str, Any]) -> dict[str, Any]:
         run = self.get_run(run_id)
@@ -391,6 +444,15 @@ class MasterRegularService:
         state = _STATES_BY_CONTROL[action]
         active = self._active_jobs.get(run_id)
         launch = state == "RUNNING" and self.jobs is not None and self.sim is not None
+        if state == "RUNNING" and not active:
+            run = self.get_run(run_id)
+            auto = run["policy"].get("auto_feed_spec")
+            if (auto is not None and run["send_used"] < run["send_cap"]
+                    and not self.list_candidates(run_id, state="STAGED", limit=1)["items"]):
+                spec = FormulaSpec.from_dict(auto)
+                refill = self.feed(run_id, {"spec": {**auto, "count": min(spec.count, run["send_cap"] - run["send_used"])},
+                                            "expected_revision": payload.get("expected_revision", run["revision"])})
+                payload = {**payload, "expected_revision": refill["revision"]}
         with self.db.transaction() as conn:
             if state == "RUNNING" and active:
                 rev = conn.execute("SELECT revision FROM mr_runs WHERE id=?", (run_id,)).fetchone()[0]
@@ -469,19 +531,38 @@ class MasterRegularService:
                     "SELECT * FROM mr_run_scopes WHERE owner=? AND run_id=?", (owner, run_id),
                 )}
                 staged = conn.execute(
-                    """SELECT rc.id,rc.scope_id,rc.candidate_id,c.expression
+                    """SELECT rc.id,rc.scope_id,rc.candidate_id,rc.reasons_json,c.expression
                     FROM mr_run_candidates rc JOIN mr_candidates c ON c.owner=rc.owner AND c.id=rc.candidate_id
-                    WHERE rc.owner=? AND rc.run_id=? AND rc.state='STAGED' ORDER BY rc.added_at,rc.id""",
+                    WHERE rc.owner=? AND rc.run_id=? AND rc.state='STAGED' ORDER BY rc.added_at,rc.rowid""",
                     (owner, run_id),
                 ).fetchall()
                 conn.execute("UPDATE mr_rounds SET staged_count=?,job_id=? WHERE owner=? AND id=?",
                              (len(staged), job_id, owner, round_id))
 
-            selected = staged[:max(0, run["send_cap"] - run["send_used"])]
-            total = len(selected)
+            policy = json.loads(run["policy_json"] or "{}")
+            remaining = run["send_cap"] - run["send_used"]
+            self.ledger.seed_from_history(owner)
             groups = defaultdict(list)
-            for candidate in selected:
-                groups[candidate["scope_id"]].append(candidate)
+            summary.update(skipped_duplicates=0, cached=[])
+            total = 0
+            with self.db.transaction() as conn:
+                for candidate in staged:
+                    if total >= remaining:
+                        break
+                    sid = candidate["scope_id"]
+                    tags = json.loads(candidate["reasons_json"])
+                    claimed, row = self.ledger.claim(owner, "REGULAR", candidate["expression"],
+                                                     scope_settings(scopes[sid]), run_id=run_id,
+                                                     source="master_regular")
+                    if not claimed and "allow_duplicates" not in tags and policy.get("allow_duplicates") is not True:
+                        summary["skipped_duplicates"] += 1
+                        summary["cached"].append(row)
+                        if row["status"] != "CLAIMED" or row["run_id"] != run_id:
+                            conn.execute("UPDATE mr_run_candidates SET state='EXCLUDED' WHERE owner=? AND id=?",
+                                         (owner, candidate["id"]))
+                        continue
+                    groups[sid].append({**candidate, "claim_id": row["id"] if claimed else None})
+                    total += 1
 
             def report(region, message):
                 progress(
@@ -502,23 +583,24 @@ class MasterRegularService:
                     f"{summary['count']}/{total} · {summary['passed']} PASS · {summary['errors']} ERR",
                 )
 
+            claims = {}
             for index, (scope_id, group) in enumerate(groups.items()):
-                if should_cancel():
-                    raise CancelledError()
-                scope = scopes[scope_id]
-                report(scope["region"], f"dispatching {len(group)} candidate(s)")
-                settings = _normalize_sim_settings({
-                    **json.loads(scope["settings_json"]),
-                    **{key: scope[key] for key in ("instrument", "region", "delay", "universe")},
-                })
                 for cand in group:
-                    by_expression[index, cand["expression"].strip()].append(cand)
-                dispatch.append((settings, [c["expression"] for c in group]))
-            policy = json.loads(run["policy_json"] or "{}")
-            self.brain.simulate_groups_detailed(
-                dispatch, batch_size=policy.get("batch_size"), concurrency=policy.get("concurrency"),
-                on_item=on_item, should_cancel=should_cancel,
-            )
+                    key = index, cand["expression"].strip()
+                    by_expression[key].append(cand)
+                    if cand["claim_id"]:
+                        claims[key] = cand["claim_id"]
+                dispatch.append((scope_settings(scopes[scope_id]), [c["expression"] for c in group]))
+            if dispatch:
+                with self.ledger.dispatch(claims) as posting:
+                    for sid, group in groups.items():
+                        if should_cancel():
+                            raise CancelledError()
+                        report(scopes[sid]["region"], f"dispatching {len(group)} candidate(s)")
+                    self.brain.simulate_groups_detailed(
+                        dispatch, batch_size=policy.get("batch_size"), concurrency=policy.get("concurrency"),
+                        on_item=on_item, on_post=posting, should_cancel=should_cancel,
+                    )
             round_state = "COMPLETED"
         except SessionExpired:
             round_state = "WAITING_AUTH"
@@ -569,6 +651,8 @@ class MasterRegularService:
                  f"r{round_no}", f"j{job_id[:8]}", metrics.get("alpha_id"), status,
                  "FINAL" if metrics else "UNKNOWN", json.dumps(metrics), json.dumps(checks), digest, now),
             )
+            if cand["claim_id"]:
+                self.ledger.record_result(cand["claim_id"], status, metrics.get("alpha_id"))
             used = min(summary["send_cap"], summary["send_used"] + 1)
             conn.execute("UPDATE mr_runs SET send_used=?,updated_at=? WHERE owner=? AND id=?",
                          (used, now, owner, summary["run_id"]))

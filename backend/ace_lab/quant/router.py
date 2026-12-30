@@ -271,6 +271,7 @@ class QuantEngine:
             body = await request.json()
             return self.sim.quick_simulate(
                 body.get("expressions") or [], body.get("settings") or {}, owner=self._owner(),
+                allow_duplicates=body.get("allow_duplicates") is True,
                 batch_size=body.get("batch_size"), concurrency=body.get("concurrency"),
             )
 

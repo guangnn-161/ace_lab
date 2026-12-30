@@ -55,7 +55,7 @@ INPUTS = {
     "master_create_run": "request_id draft",
     "master_import_history": "run_id request_id expected_revision sources dry_run",
     "master_stage_candidates": "run_id request_id expected_revision expressions scope_ids",
-    "master_feed": "run_id request_id expected_revision scope_ids dataset_ids field_ids preview",
+    "master_feed": "run_id request_id expected_revision scope_ids dataset_ids field_ids preview spec?",
     "master_quote": "run_id request_id expected_revision selection",
     "master_propose_start": "run_id expected_revision title idempotency_key quote_id seal",
     "master_propose_pause": "run_id expected_revision title idempotency_key",
@@ -342,6 +342,7 @@ def test_stdio_all_tools(scope, client, monkeypatch):
             "dataset_ids": [],
             "field_ids": [],
             "preview": True,
+            "spec": {"strategy": "forge", "count": 60},
         },
         "master_quote": {
             "run_id": "run_1",

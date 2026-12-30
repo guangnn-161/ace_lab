@@ -590,6 +590,7 @@ class MasterRegularBridge:
         dataset_ids: list[str],
         field_ids: list[str],
         preview: bool,
+        spec: dict[str, Any] | None = None,
         project_id: str | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
@@ -604,6 +605,7 @@ class MasterRegularBridge:
                 "dataset_ids": dataset_ids,
                 "field_ids": field_ids,
                 "preview": preview,
+                **({"spec": spec} if spec is not None else {}),
             },
             project_id=project_id,
             actor=actor,

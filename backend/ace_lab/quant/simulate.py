@@ -16,6 +16,7 @@ from .catalog import CatalogService
 from .db import QuantDB
 from .jobs import JobRunner
 from .rankings import RankingsService, _finite, _pnl_dates
+from .trial_ledger import TrialLedger
 
 _TERMINAL = {"PASS", "FAIL", "WARNING"}
 
@@ -256,6 +257,7 @@ class SimulationService:
         self.jobs = jobs
         self.catalog = catalog
         self.rankings = rankings
+        self.ledger = TrialLedger(db)
 
     def _owner(self) -> str:
         ident = self.brain.verified_identity()
@@ -420,7 +422,7 @@ class SimulationService:
 
     def quick_simulate(
         self, expressions: list[str], settings: dict[str, Any], owner: str | None = None,
-        *, batch_size: int | None = None, concurrency: int | None = None,
+        *, batch_size: int | None = None, concurrency: int | None = None, allow_duplicates: bool = False,
     ) -> dict[str, Any]:
         cleaned = [str(e).strip() for e in expressions if str(e).strip()]
         if not cleaned or len(cleaned) > 200:
@@ -433,25 +435,14 @@ class SimulationService:
         acct = owner if owner is not None else self._owner()
 
         def task(progress, should_cancel):
-            progress(done=0, total=len(cleaned), message=f"Simulating {len(cleaned)} expression(s)…")
-            raw_list = self.brain.simulate_expressions(
-                cleaned,
-                norm,
-                progress=lambda d, t: progress(done=d, total=t, message=f"Simulated {d}/{t}"),
-                should_cancel=should_cancel,
-                batch_size=batch_size,
-                concurrency=concurrency,
-            )
-            results = []
-            for raw in raw_list:
-                _, _, item = self._upsert_alpha(raw, acct)
-                if item:
-                    results.append(item)
-            return {"results": results, "count": len(results), "settings": norm}
+            result = self._dispatch([(norm, cleaned)], acct, progress, should_cancel,
+                                    batch_size, concurrency, allow_duplicates)
+            return {**result, "settings": norm}
 
         return {"job_id": self.jobs.submit("quick-simulate", task)}
 
-    def batch_simulate(self, payload: dict[str, Any], owner: str | None = None) -> dict[str, Any]:
+    def batch_simulate(self, payload: dict[str, Any], owner: str | None = None,
+                       *, allow_duplicates: bool = False) -> dict[str, Any]:
         batches = payload.get("batches") or []
         if not isinstance(batches, list) or not batches:
             raise ValueError("No simulation batches provided.")
@@ -464,24 +455,54 @@ class SimulationService:
                 if isinstance(b, dict) and isinstance(b.get("expressions"), list)
                 and b["expressions"] and isinstance(b.get("settings") or {}, dict)
             ]
-            items = self.brain.simulate_groups_detailed(
-                groups, batch_size=payload.get("batch_size"), concurrency=payload.get("concurrency"),
-                on_item=lambda _, done, total: progress(
-                    done=done, total=total, message=f"Simulated {done}/{total}"
-                ),
-                should_cancel=should_cancel,
-            )
-            all_results = []
-            for result in items:
-                if result["ok"]:
-                    _, _, item = self._upsert_alpha(result["raw"], acct)
-                    if item:
-                        all_results.append(item)
-            if any(not result["ok"] for result in items):
-                raise RuntimeError("BRAIN simulation failed")
-            return {"results": all_results, "count": len(all_results)}
+            return self._dispatch(groups, acct, progress, should_cancel, payload.get("batch_size"),
+                                  payload.get("concurrency"), allow_duplicates or payload.get("allow_duplicates") is True)
 
         return {"job_id": self.jobs.submit("batch-queue", task)}
+
+    def _dispatch(self, groups, owner, progress, should_cancel, batch_size, concurrency, allow_duplicates):
+        dispatch, cached, results = [], [], []
+        claims = {}
+        self.ledger.seed_from_history(owner or "local")
+        with self.db.transaction():
+            for settings, expressions in groups:
+                fresh = []
+                for expr in (str(e).strip() for e in expressions):
+                    if not expr:
+                        continue
+                    claimed, row = self.ledger.claim(owner, "REGULAR", expr, settings)
+                    if claimed:
+                        claims[len(dispatch), expr] = row["id"]
+                    elif not allow_duplicates:
+                        cached.append(row)
+                        continue
+                    fresh.append(expr)
+                if fresh:
+                    dispatch.append((settings, fresh))
+
+        def settle(result, done, total):
+            claim_id = claims.get((result["group_index"], result["expression"]))
+            with self.db.transaction():
+                status = "ERROR"
+                if result["ok"]:
+                    _, passed, item = self._upsert_alpha(result["raw"], owner)
+                    if item:
+                        results.append(item)
+                        status = "PASS" if passed else "FAIL"
+                if claim_id:
+                    self.ledger.record_result(claim_id, status, result.get("alpha_id"))
+            progress(done=done, total=total, message=f"Simulated {done}/{total}")
+
+        if dispatch:
+            with self.ledger.dispatch(claims) as posting:
+                items = self.brain.simulate_groups_detailed(
+                    dispatch, batch_size=batch_size, concurrency=concurrency,
+                    on_item=settle, on_post=posting, should_cancel=should_cancel,
+                )
+            if any(not result["ok"] for result in items):
+                raise RuntimeError("BRAIN simulation failed")
+        return {"results": results, "count": len(results), "cached": cached,
+                "skipped_duplicates": len(cached)}
 
     def alpha_pnl(
         self, alpha_id: str, refresh: bool = False, owner: str | None = None

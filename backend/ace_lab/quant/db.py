@@ -133,6 +133,25 @@ CREATE TABLE IF NOT EXISTS sim_results (
   PRIMARY KEY (id)
 );
 
+CREATE TABLE IF NOT EXISTS sim_trial_ledger (
+  id INTEGER PRIMARY KEY,
+  owner TEXT NOT NULL,
+  experiment_kind TEXT NOT NULL,
+  canonical_ast_hash TEXT NOT NULL,
+  core_hash TEXT NOT NULL,
+  effective_settings_hash TEXT NOT NULL,
+  expression TEXT NOT NULL,
+  settings_json TEXT NOT NULL CHECK(json_valid(settings_json)),
+  status TEXT NOT NULL,
+  alpha_id TEXT,
+  run_id TEXT,
+  source TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(owner, experiment_kind, canonical_ast_hash, effective_settings_hash)
+) STRICT;
+CREATE INDEX IF NOT EXISTS trial_alpha ON sim_trial_ledger(owner, alpha_id);
+
 CREATE TABLE IF NOT EXISTS account_alpha_snapshots (
   alpha_id VARCHAR NOT NULL,
   created_at FLOAT NOT NULL DEFAULT 0,

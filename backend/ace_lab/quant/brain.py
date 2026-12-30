@@ -29,6 +29,8 @@ Row = dict[str, Any]
 class SessionExpired(RuntimeError):
     """The caller must ask the user to sign in again."""
 
+    rejected = False
+
 
 class _SubmissionHub(Protocol):
     def consume_confirmation(self, alpha_id: str, account: str, generation: str) -> bool: ...
@@ -620,7 +622,9 @@ class BrainClient:
                 with self._lock:
                     if client is self._client:
                         self._reset()
-                raise SessionExpired("BRAIN session expired")
+                error = SessionExpired("BRAIN session expired")
+                error.rejected = True
+                raise error
             delay = _retry(response)
             # The multi-sim queue must release its slot before waiting for capacity.
             if attempt < 5 and (
@@ -729,6 +733,7 @@ class BrainClient:
         batch_size: int | None = None,
         concurrency: int | None = None,
         on_item: Callable[[Row, int, int], None] | None = None,
+        on_post: Callable[[Sequence[_Entry], bool], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> list[Row]:
         """Pack compatible scopes and emit results in completion order."""
@@ -781,6 +786,8 @@ class BrainClient:
                         {"type": "REGULAR", "settings": chunk.settings, "regular": expr}
                         for _, expr in chunk.entries
                     ]
+                    if on_post:
+                        on_post(chunk.entries, True)
                     try:
                         response = self._request(
                             "POST",
@@ -789,7 +796,13 @@ class BrainClient:
                             should_cancel=cancelled,
                             json=batch[0] if len(batch) == 1 else batch,
                         )
+                    except SessionExpired as exc:
+                        if on_post and exc.rejected:
+                            on_post(chunk.entries, False)
+                        raise
                     except httpx.HTTPStatusError as exc:
+                        if on_post:
+                            on_post(chunk.entries, False)
                         code = exc.response.status_code
                         if code == 429 or (code == 503 and "Retry-After" in exc.response.headers):
                             if chunk.attempt + 1 >= 20:

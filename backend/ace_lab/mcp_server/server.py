@@ -407,8 +407,9 @@ _CATALOG = {
         scope_ids={**_STR_LIST, "minItems": 1, "maxItems": 8},
     ),
     "master_feed": _tool(
-        "Browse local catalog coverage or stage field-backed seeds.",
-        "run_id request_id expected_revision scope_ids dataset_ids field_ids preview",
+        "Preview or stage up to 200 typed formulas locally. Supply only spec constraints "
+        "such as strategy, count, max_ops and field_novelty. Empty ID lists enable discovery.",
+        "run_id request_id expected_revision scope_ids dataset_ids field_ids preview spec?",
         kind="edit",
         run_id=_ID,
         request_id=_ID,
@@ -417,6 +418,7 @@ _CATALOG = {
         dataset_ids=_STR_LIST,
         field_ids=_STR_LIST,
         preview={"type": "boolean"},
+        spec=_OBJECT,
     ),
     "master_quote": _tool(
         "Create a sealed Master Regular quote without approving execution.",
