@@ -11,6 +11,7 @@ import httpx
 import pytest
 from ace_lab.api.app import create_app
 from ace_lab.quant.db import QuantDB
+from ace_lab.quant.fastexpr import validate_expression
 from ace_lab.quant.router import QuantEngine
 from fastapi.testclient import TestClient
 
@@ -21,6 +22,7 @@ class FakeBrain:
         self.simulations = {}
         self.alphas = {}
         self.reject_batch = False
+        self.cancel_first_batch = False
         self.status = 201
         self.block = False
         self.entered = Event()
@@ -50,6 +52,7 @@ class FakeBrain:
                 children.append(sid if not children else "/simulations/" + sid)
                 self.simulations["/simulations/" + sid] = (
                     {"status": "ERROR", "message": "bad expression"} if expr == "bad"
+                    else {"status": "CANCELLED"} if self.cancel_first_batch and len(self.posts) == 1
                     else {"alpha": aid}
                 )
                 self.alphas["/alphas/" + aid] = {
@@ -253,6 +256,52 @@ def test_upsert_and_evaluation_roll_back_together(engine):
     assert mr.list_candidates(rid)["items"][0]["state"] == "STAGED"
     with quant.db.connect() as db:
         assert not db.execute("SELECT 1 FROM sim_results").fetchone()
+
+
+def test_ts_ir_rejected_even_with_old_catalog(engine):
+    quant, _, _ = engine
+    expr = "rank(ts_ir(close, 20))"
+    with quant.db.connect() as db:
+        db.execute("INSERT OR IGNORE INTO operator_ref(name, signature) VALUES ('ts_ir', 'ts_ir(x, d)')")
+    cached, = quant.catalog.validate_expressions([expr], fields=["close"])["results"]
+    for verdict in (validate_expression(expr), cached):
+        assert not verdict["ok"] and "Unknown operator ts_ir" in verdict["issues"]
+
+
+def test_detailed_batch_retries_only_cancelled_siblings(engine):
+    quant, _, fake = engine
+    fake.cancel_first_batch = True
+    good = [f"x{i}" for i in range(9)]
+    calls = []
+    items = quant.brain.simulate_batch_detailed(
+        [*good, "bad"], {},
+        on_item=lambda item, done, total: calls.append((item["expression"], done, total)),
+    )
+    assert [[row["regular"] for row in post] for post in fake.posts] == [[*good, "bad"], good]
+    assert calls == [(expr, i, 10) for i, expr in enumerate(["bad", *good], 1)]
+    assert not items[0]["ok"] and items[0]["error"] == "bad expression"
+    assert [item["raw"]["regular"]["code"] for item in items if item["ok"]] == good
+
+
+def test_detailed_batch_splits_unattributed_cancellations(engine):
+    quant, _, fake = engine
+    fake.cancel_first_batch = True
+    exprs = ["a", "b", "c", "d", "e"]
+    items = quant.brain.simulate_batch_detailed(exprs, {})
+    assert [[row["regular"] for row in post] for post in fake.posts] == [exprs, exprs[:2], exprs[2:]]
+    assert [item["expression"] for item in items if item["ok"]] == exprs
+    assert len(items) == len(exprs)
+
+
+def test_detailed_batch_user_cancel_prevents_retry(engine):
+    quant, _, fake = engine
+    fake.cancel_first_batch = True
+    stop = Event()
+    items = quant.brain.simulate_batch_detailed(
+        ["bad", "a", "b"], {}, on_item=lambda *_: stop.set(), should_cancel=stop.is_set,
+    )
+    assert len(fake.posts) == 1
+    assert [item["error"] for item in items] == ["bad expression", "CANCELLED", "CANCELLED"]
 
 
 def test_detailed_batch_normalizes_chunks_and_counts(engine):

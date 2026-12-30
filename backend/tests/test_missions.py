@@ -197,6 +197,56 @@ def test_mission_resume_guards(mission, mode, event):
     assert current["cycle"] == 1 and turns.empty()
 
 
+@pytest.mark.parametrize("guard", [None, "kill", "policy", "manual", "cap"])
+def test_job_completed_during_turn(mission, monkeypatch, guard):
+    state, m, turns = mission
+    pid, tid = m["project_id"], m["thread_id"]
+    job = {
+        "id": "job1", "kind": "master-regular-run", "status": "COMPLETED",
+        "result_json": json.dumps({"project_ref": pid, "run_id": "mr_a", "passed": 4}),
+    }
+    busy = []
+
+    def send(thread_id, prompt):
+        turns.put((thread_id, prompt))
+        if prompt != "launch":
+            return
+        state.repo.update_thread(tid, status="running")
+        state.missions.on_job_completed(job, auto_approve=state.auto_approve)
+        busy.append(state.missions.list_missions(pid)[0])
+        if guard == "kill":
+            state.auto_approve.set_kill_switch(pid, True, missions=state.missions)
+        elif guard == "policy":
+            state.auto_approve.update_policy(pid, kill_switch=True)
+        elif guard == "manual":
+            state.missions.update_orchestration(pid, m["id"], auto_orchestrate=False)
+        elif guard == "cap":
+            state.missions.update_orchestration(pid, m["id"], max_cycles=1)
+        state.repo.update_thread(tid, status="ready")
+
+    monkeypatch.setattr(state.supervisor, "send_message", send)
+    state.missions._run_turn(pid, m["id"], tid, "launch")
+    assert turns.get_nowait() == (tid, "launch")
+    queued, = busy
+    assert queued["cycle"] == 1 and queued["orchestrator_log"][-1]["event"] == "job_completed_thread_busy"
+    pending = queued["pending_job_resume"]
+    assert pending["job_id"] == "job1" and pending["run_id"] == "mr_a"
+    current, = state.missions.list_missions(pid)
+    assert "pending_job_resume" not in current
+    entry = current["orchestrator_log"][-1]
+    if guard is None:
+        assert turns.get_nowait() == (tid, pending["prompt"])
+        assert "cycle 2/3" in pending["prompt"] and "passed=4" in pending["prompt"]
+        assert current["cycle"] == 2 and entry["event"] == "auto_resumed_after_job"
+        assert entry["summary"] == pending["detail"]
+    else:
+        assert current["cycle"] == 1
+        assert current["paused"] == (guard != "manual")
+        if guard == "cap":
+            assert entry["event"] == "max_cycles_reached"
+    assert turns.empty()
+
+
 def test_final_dispatch_never_resumes(mission, monkeypatch):
     state, m, turns = mission
     dispatch = Mock(return_value={"ok": True})

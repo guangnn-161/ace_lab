@@ -149,6 +149,8 @@ class CatalogService:
                     for row in conn.execute(
                         "SELECT * FROM operator_ref WHERE scope=? ORDER BY name", (scope,)
                     )
+                    # Existing databases retain operators seeded by older versions.
+                    if scope != "REGULAR" or row["name"] != "ts_ir"
                 ]
             }
 

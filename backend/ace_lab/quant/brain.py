@@ -653,7 +653,7 @@ class BrainClient:
         def _poll_sim(client, path, should_cancel) -> Row:
             for _ in range(240):
                 result = self._request("GET", path, client=client, should_cancel=should_cancel).json()
-                if (str(result.get("status")).upper() in failures
+                if (str(result.get("status")).upper() in failures | {"COMPLETE", "COMPLETED"}
                         or result.get("alpha") or result.get("children")):
                     return result
                 time.sleep(1)
@@ -691,6 +691,9 @@ class BrainClient:
                 return
             parent = _poll_sim(client, urljoin(str(response.url), location), should_cancel)
             children = parent.get("children") or []
+            ok = []
+            failed = []
+            cancelled = []
             for index, expr in enumerate(chunk):
                 if index < len(children):
                     child = str(children[index])
@@ -699,19 +702,45 @@ class BrainClient:
                 elif not children and (index == 0 or not parent.get("alpha")):
                     sim_res = parent
                 else:
-                    _error(expr, "MISSING_CHILD", {})
+                    failed.append((expr, "MISSING_CHILD", {}))
                     continue
                 status = str(sim_res.get("status") or "").upper()
                 alpha_id = sim_res.get("alpha")
-                if status in failures or not alpha_id:
-                    _error(expr, str(sim_res.get("message") or status or "SIM_ERROR"), sim_res)
-                    continue
+                if status not in failures and alpha_id:
+                    ok.append((expr, str(alpha_id)))
+                elif status == "CANCELLED":
+                    cancelled.append((expr, sim_res))
+                else:
+                    failed.append((expr, str(sim_res.get("message") or status or "SIM_ERROR"), sim_res))
+
+            for expr, alpha_id in ok:
                 raw = self._request(
-                    "GET", f"/alphas/{quote(str(alpha_id), safe='')}",
+                    "GET", f"/alphas/{quote(alpha_id, safe='')}",
                     client=client, should_cancel=should_cancel,
                 ).json()
-                _emit({"ok": True, "expression": expr, "alpha_id": str(alpha_id),
+                _emit({"ok": True, "expression": expr, "alpha_id": alpha_id,
                        "error": None, "raw": raw})
+            for expr, error, sim_res in failed:
+                _error(expr, error, sim_res)
+
+            if not cancelled:
+                return
+            if len(chunk) == 1 or (should_cancel and should_cancel()):
+                for expr, sim_res in cancelled:
+                    _error(expr, str(sim_res.get("message") or "CANCELLED"), sim_res)
+                return
+
+            # BRAIN can cancel every sibling of one invalid expression.
+            retry = [expr for expr, _ in cancelled]
+            if failed:
+                _run_chunk(retry)
+            elif len(retry) > 1:
+                mid = len(retry) // 2
+                _run_chunk(retry[:mid])
+                _run_chunk(retry[mid:])
+            else:
+                expr, sim_res = cancelled[0]
+                _error(expr, "CANCELLED", sim_res)
 
         for start in range(0, total, chunk_sz):
             _run_chunk(exprs[start : start + chunk_sz])

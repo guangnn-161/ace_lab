@@ -21,7 +21,7 @@ SIGNATURES = {
         "x, y, z": "trade_when",
         "x, d": "ts_sum ts_mean ts_std_dev ts_product ts_delay ts_delta ts_arg_max ts_arg_min "
         "ts_max ts_min ts_zscore ts_av_diff ts_count_nans ts_median ts_skewness "
-        "ts_kurtosis ts_ir last_diff_value",
+        "ts_kurtosis last_diff_value",
         "x, k=0.5": "ts_weighted_delay",
         "x, d, mode=1": "ts_returns",
         "x, d, buckets=10": "ts_entropy",

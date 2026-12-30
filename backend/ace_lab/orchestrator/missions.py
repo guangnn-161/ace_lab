@@ -232,14 +232,41 @@ class MissionService:
         )
 
     def _run_turn(self, project_id: str, mission_id: str, thread_id: str, prompt: str) -> None:
-        try:
-            self.supervisor.send_message(thread_id, prompt)
-        except Exception as exc:  # noqa: BLE001 - isolate background daemon failures
-            LOG.warning("Mission %s turn failed: %s", mission_id, exc)
-        finally:
-            self.events.publish_sync(
-                "mission.updated", {"mission_id": mission_id}, project_id=project_id, thread_id=thread_id
-            )
+        while prompt:
+            try:
+                self.supervisor.send_message(thread_id, prompt)
+            except Exception as exc:  # noqa: BLE001 - isolate background daemon failures
+                LOG.warning("Mission %s turn failed: %s", mission_id, exc)
+            finally:
+                prompt = self._take_job_resume(project_id, mission_id)
+                self.events.publish_sync(
+                    "mission.updated", {"mission_id": mission_id}, project_id=project_id, thread_id=thread_id
+                )
+
+    def _take_job_resume(self, project_id: str, mission_id: str) -> str | None:
+        with self.repo.connection(write=True) as db:
+            items = self._load_locked(db, project_id)
+            mission = next((m for m in items if m["id"] == mission_id), None)
+            if not mission or not mission.get("pending_job_resume"):
+                return None
+            if self.supervisor.get_thread(mission["thread_id"])["status"] == "running":
+                return None
+            pending = mission.pop("pending_job_resume")
+            prompt = None
+            if mission["auto_orchestrate"] and not mission["paused"]:
+                policy = self.repo.kv_get(f"auto_approve.policy.{project_id}", {})
+                if policy.get("kill_switch"):
+                    mission["paused"] = True
+                    _record(mission, "kill_switch_blocked", pending["detail"])
+                elif int(mission["cycle"]) >= int(mission["max_cycles"]):
+                    mission["paused"] = True
+                    _record(mission, "max_cycles_reached", pending["detail"])
+                else:
+                    mission["cycle"] = int(mission["cycle"]) + 1
+                    _record(mission, "auto_resumed_after_job", pending["detail"])
+                    prompt = pending["prompt"]
+            self._save_locked(db, project_id, items)
+            return prompt
 
     @staticmethod
     def build_mission_brief(mission: dict[str, Any]) -> str:
@@ -580,6 +607,7 @@ class MissionService:
                     _record(mission, "waiting_for_sim_job",
                             f"Waiting for Master Regular job {resp['job_id']} ({resp.get('run_id')}).")
                 elif action == "dispatch_review_batch":
+                    mission.pop("pending_job_resume", None)
                     _record(
                         mission, "submission_dispatched",
                         "Final submission batch approved — auto-orchestrator complete (ZERO_AUTO_SUBMIT).",
@@ -689,6 +717,13 @@ class MissionService:
                     mission["paused"] = True
                     _record(mission, "max_cycles_reached", detail)
                 elif self.supervisor.get_thread(tid)["status"] == "running":
+                    mission["pending_job_resume"] = {
+                        "job_id": job_id, "run_id": run_id, "detail": detail,
+                        "prompt": _round_prompt(
+                            {**mission, "cycle": int(mission["cycle"]) + 1},
+                            {**meta, **result, "run_id": run_id},
+                        ),
+                    }
                     _record(mission, "job_completed_thread_busy", detail)
                 else:
                     mission["cycle"] = int(mission["cycle"]) + 1
