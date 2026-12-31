@@ -404,6 +404,12 @@ class BrainClient:
         response = client.post(url)
         if response.status_code in (202, 401, 403):
             return {**self.login_status(), "state": "pending"}
+        if response.status_code in (404, 410):
+            with self._lock:
+                if client is self._client:
+                    self._ticket = {}
+                    self._pending_save = None
+            raise SessionExpired("Verification link expired")
         response.raise_for_status()
         return self._adopt(client, response)
 
