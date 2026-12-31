@@ -81,7 +81,9 @@ class QuantEngine:
         self.master_regular = MasterRegularService(
             self.db, self.brain, self.catalog, jobs=self.jobs, sim=self.sim
         )
-        self.master_super = MasterSuperService(self.db, self.brain, self.catalog)
+        self.master_super = MasterSuperService(
+            self.db, self.brain, self.catalog, jobs=self.jobs, sim=self.sim
+        )
         self.guards = GuardsOpsService(self.db, self.catalog, self.rankings, self.hub, self.jobs)
         self.app = self._build_app()
         self._sync_transport = _SyncASGITransport(self.app)

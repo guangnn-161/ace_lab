@@ -43,6 +43,14 @@ def _parse_ts(raw: Any) -> float:
 
 
 def _extract_expr(row: dict[str, Any]) -> str:
+    def code(block: Any) -> str:
+        if isinstance(block, dict):
+            block = block.get("code") or block.get("expression") or block.get("formula")
+        return block.strip() if isinstance(block, str) else ""
+
+    selection, combo = code(row.get("selection")), code(row.get("combo"))
+    if (selection and combo) or str(row.get("type") or "").upper() == "SUPER":
+        return f"{selection} -> {combo}" if selection or combo else ""
     for key in ("regular", "combo", "super", "selection"):
         block = row.get(key)
         if isinstance(block, dict):
@@ -370,12 +378,9 @@ class SimulationService:
         pp_corr = _pp_corr_from_checks(checks)
         budget = self.catalog.expression_budget(expr, region=region or None, delay=delay)
         n_ops = int(budget.get("n_ops") or 0)
-        alpha_source = (
-            "super"
-            if str(raw.get("type") or "").upper() == "SUPER"
-            or fastexpr.is_super_expression(expr)
-            else "simulation"
-        )
+        is_super = fastexpr.is_super_expression(expr, raw.get("type") or "")
+        alpha_source = "super" if is_super else "simulation"
+        test_period = str(s_raw.get("testPeriod") or "P0Y0M0D") if is_super else "P0Y0M0D"
         created_ts = _parse_ts(raw.get("dateCreated") or raw.get("createdAt"))
         with self.db.connect() as conn:
             existing = conn.execute(
@@ -405,11 +410,11 @@ class SimulationService:
                     powerpool_corr, tests_failed, passed_gate, gate_reasons, n_ops, tagged,
                     test_period, inversion_candidate, evidence_json, metrics_json, transfer_study_id,
                     alpha_owner, alpha_source, configuration_json)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','P0Y0M0D',0,?,'{}',0,?,?,?)""",
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,0,?,'{}',0,?,?,?)""",
                     (
                         created_ts, alpha_id, expr, region, delay, universe, neutral, sharpe,
                         fitness, turnover, returns, margin, drawdown, pp_corr, tests_failed,
-                        passed_gate, json.dumps(reasons), n_ops, evidence, owner, alpha_source,
+                        passed_gate, json.dumps(reasons), n_ops, test_period, evidence, owner, alpha_source,
                         json.dumps(s_raw),
                     ),
                 )

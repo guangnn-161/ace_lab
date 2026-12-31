@@ -26,6 +26,7 @@ from .credentials import CredentialStore, _write_json
 _API = "https://api.worldquantbrain.com"
 _log = logging.getLogger(__name__)
 Row = dict[str, Any]
+SUPER_MAX_CONCURRENCY = 3
 
 
 class SessionExpired(RuntimeError):
@@ -811,6 +812,42 @@ class BrainClient:
         chunks.sort(key=lambda chunk: len(chunk.entries), reverse=True)
         slots = int(concurrency if concurrency is not None else self._sim_concurrency)
         max_slots = max(1, min(slots, 16, len(chunks)))
+        return self._simulate_chunks(chunks, max_slots, on_item, on_post, should_cancel)
+
+    def simulate_super_detailed(
+        self,
+        items: Sequence[tuple[Row, str, str]],
+        *,
+        concurrency: int = 2,
+        on_item: Callable[[Row, int, int], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> list[Row]:
+        """Validate the entire dispatch before sending one SUPER pair per request."""
+        chunks = []
+        combos = []
+        for index, (settings, selection, combo) in enumerate(items):
+            config = dict(settings)
+            limit = config.get("selectionLimit")
+            if type(limit) is not int or limit < 10:
+                raise ValueError("selectionLimit must be an integer >= 10")
+            handling = config.setdefault("selectionHandling", "POSITIVE")
+            for key, value in (("selectionHandling", handling), ("selection", selection), ("combo", combo)):
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"{key} must be a non-empty string")
+            chunks.append(_Chunk(config, [(index, selection)]))
+            combos.append(combo)
+        max_slots = max(1, min(int(concurrency or 2), SUPER_MAX_CONCURRENCY, len(items)))
+        return self._simulate_chunks(chunks, max_slots, on_item, None, should_cancel, combos)
+
+    def _simulate_chunks(
+        self,
+        chunks: list[_Chunk],
+        max_slots: int,
+        on_item: Callable[[Row, int, int], None] | None,
+        on_post: Callable[[Sequence[_Entry], bool], None] | None,
+        should_cancel: Callable[[], bool] | None,
+        super_combos: Sequence[str] | None = None,
+    ) -> list[Row]:
         queue = _SimQueue(chunks, max_slots)
         client = self._client
         total = sum(len(chunk.entries) for chunk in chunks)
@@ -822,14 +859,11 @@ class BrainClient:
 
         def emit(entry: _Entry, alpha_id: str | None, error: str | None, raw: Row) -> None:
             index, expr = entry
-            item = {
-                "ok": error is None,
-                "expression": expr,
-                "alpha_id": alpha_id,
-                "error": error,
-                "raw": raw,
-                "group_index": index,
-            }
+            item = {"ok": error is None, "alpha_id": alpha_id, "error": error, "raw": raw}
+            if super_combos is None:
+                item.update(expression=expr, group_index=index)
+            else:
+                item.update(index=index, selection=expr, combo=super_combos[index])
             with emit_lock:
                 if queue.abort_event.is_set():
                     raise CancelledError()
@@ -840,10 +874,16 @@ class BrainClient:
         def worker() -> None:
             try:
                 while (chunk := queue.take(cancelled)) is not None:
-                    batch = [
-                        {"type": "REGULAR", "settings": chunk.settings, "regular": expr}
-                        for _, expr in chunk.entries
-                    ]
+                    if super_combos is not None:
+                        (index, selection), = chunk.entries
+                        payload = {"type": "SUPER", "settings": chunk.settings,
+                                   "selection": selection, "combo": super_combos[index]}
+                    else:
+                        batch = [
+                            {"type": "REGULAR", "settings": chunk.settings, "regular": expr}
+                            for _, expr in chunk.entries
+                        ]
+                        payload = batch[0] if len(batch) == 1 else batch
                     if on_post:
                         on_post(chunk.entries, True)
                     try:
@@ -852,7 +892,7 @@ class BrainClient:
                             "/simulations",
                             client=client,
                             should_cancel=cancelled,
-                            json=batch[0] if len(batch) == 1 else batch,
+                            json=payload,
                         )
                     except SessionExpired as exc:
                         if on_post and exc.rejected:
@@ -870,14 +910,25 @@ class BrainClient:
                             continue
                         if not 400 <= code < 500:
                             raise
-                        if len(batch) == 1:
+                        if len(chunk.entries) == 1:
                             emit(chunk.entries[0], None, f"HTTP_{code}", {})
                             retries = []
                         else:
                             retries = [_Chunk(chunk.settings, [entry]) for entry in chunk.entries]
                         queue.finish(retries, clean=False)
                     else:
-                        retries = self._finish_simulation(client, response, chunk, emit, cancelled)
+                        try:
+                            retries = self._finish_simulation(
+                                client, response, chunk, emit, cancelled, single_super=super_combos is not None
+                            )
+                        except httpx.HTTPStatusError as exc:
+                            # A rejected poll or alpha lookup must never replay an accepted POST.
+                            code = exc.response.status_code
+                            if super_combos is None or not 400 <= code < 500:
+                                raise
+                            emit(chunk.entries[0], None, f"HTTP_{code}", {})
+                            queue.finish([], clean=False)
+                            continue
                         queue.finish(retries, clean=not retries)
             except BaseException as exc:  # noqa: BLE001 - re-raised after all workers exit
                 # Preserve the originating failure even if a sibling sees cancellation first.
@@ -902,6 +953,8 @@ class BrainClient:
         chunk: _Chunk,
         emit: Callable[[_Entry, str | None, str | None, Row], None],
         cancelled: Callable[[], bool],
+        *,
+        single_super: bool = False,
     ) -> list[_Chunk]:
         failures = {"ERROR", "FAIL", "CANCELLED"}
 
@@ -911,7 +964,7 @@ class BrainClient:
                 if (
                     str(result.get("status")).upper() in failures | {"COMPLETE", "COMPLETED"}
                     or result.get("alpha")
-                    or result.get("children")
+                    or (not single_super and result.get("children"))
                 ):
                     return result
                 _sleep(1, cancelled)
@@ -924,7 +977,7 @@ class BrainClient:
                 emit(entry, None, "MISSING_LOCATION", {})
             return []
         parent = poll(urljoin(str(response.url), location))
-        children = parent.get("children") or []
+        children = [] if single_super else parent.get("children") or []
         ok = []
         failed = []
         siblings = []

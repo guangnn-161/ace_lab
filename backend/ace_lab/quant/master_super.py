@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
+from concurrent.futures import CancelledError
 from typing import Any
 from uuid import uuid4
 
-from .brain import BrainClient
+from .brain import SUPER_MAX_CONCURRENCY, BrainClient, Row, SessionExpired
 from .catalog import CatalogService
 from .db import QuantDB
+from .jobs import JobRunner
+from .simulate import SimulationService, _extract_checks, _extract_metric
 
 VOCAB: dict[str, Any] = {
     "selection_attributes": [
@@ -52,10 +56,18 @@ def _now() -> int:
 
 
 class MasterSuperService:
-    def __init__(self, db: QuantDB, brain: BrainClient, catalog: CatalogService):
+    def __init__(
+        self, db: QuantDB, brain: BrainClient, catalog: CatalogService, *,
+        jobs: JobRunner | None = None, sim: SimulationService | None = None,
+    ):
         self.db = db
         self.brain = brain
         self.catalog = catalog
+        self.jobs = jobs
+        self.sim = sim
+        self._lock = threading.Lock()
+        self._active_jobs: dict[str, str] = {}
+        self._started: set[str] = set()
 
     def _owner(self) -> str:
         ident = self.brain.verified_identity()
@@ -108,17 +120,9 @@ class MasterSuperService:
         rid = f"ms_{uuid4().hex[:12]}"
         now = _now()
         policy = draft.get("policy") or draft.get("params") or {}
-        scopes = draft.get("scopes") or [
-            {
-                "instrument": str(draft.get("instrument") or "EQUITY").upper(),
-                "region": str(draft.get("region") or "USA").upper(),
-                "delay": int(draft.get("delay") if draft.get("delay") is not None else 1),
-                "universe": str(draft.get("universe") or "TOP3000").upper(),
-                "neutralization": str(draft.get("neutralization") or "SUBINDUSTRY").upper(),
-                "decay": int(draft.get("decay") if draft.get("decay") is not None else 4),
-                "truncation": float(draft.get("truncation") if draft.get("truncation") is not None else 0.08),
-            }
-        ]
+        scope_keys = ("instrument", "region", "delay", "universe", "neutralization", "decay",
+                      "truncation", "selection_limit", "selection_handling", "test_period")
+        scopes = draft.get("scopes") or [{k: draft[k] for k in scope_keys if k in draft}]
         with self.db.connect() as conn:
             conn.execute(
                 """INSERT INTO ms_runs(owner, id, project_ref, state, revision, strategy_id,
@@ -126,24 +130,30 @@ class MasterSuperService:
                 policy_json, created_at, updated_at) VALUES (?,?,?,'DRAFT',1,?,1,?,0,?,0,?,?,?,?)""",
                 (
                     owner, rid, str(draft.get("project_ref") or "ace-lab"), strat,
-                    int(draft.get("send_cap") or 12), int(draft.get("preview_cap") or 20),
+                    int(draft.get("send_cap") if draft.get("send_cap") is not None else 12),
+                    int(draft.get("preview_cap") or 20),
                     int(draft.get("max_rounds") or 5), json.dumps(policy), now, now,
                 ),
             )
             for sc in scopes:
                 sid = f"msc_{uuid4().hex[:10]}"
+                selection_limit = int(sc.get("selection_limit") if sc.get("selection_limit") is not None else 100)
+                if selection_limit < 10:
+                    raise ValueError("selection_limit must be >= 10")
+                selection_handling = str(sc.get("selection_handling") or "POSITIVE").upper()
+                test_period = str(sc.get("test_period") or "P0Y0M0D")
                 conn.execute(
                     """INSERT INTO ms_run_scopes(owner, id, run_id, instrument, region, delay,
                     universe, neutralization, decay, truncation, test_period, selection_limit,
                     selection_handling, settings_json, scope_hash)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,'P0Y0M0D',100,'POSITIVE',?,?)""",
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         owner, sid, rid, str(sc.get("instrument") or "EQUITY").upper(),
                         str(sc.get("region") or "USA").upper(), int(sc.get("delay") if sc.get("delay") is not None else 1),
                         str(sc.get("universe") or "TOP3000").upper(), str(sc.get("neutralization") or "SUBINDUSTRY").upper(),
                         int(sc.get("decay") if sc.get("decay") is not None else 4),
                         float(sc.get("truncation") if sc.get("truncation") is not None else 0.08),
-                        json.dumps(sc), _hash(sc),
+                        test_period, selection_limit, selection_handling, json.dumps(sc), _hash(sc),
                     ),
                 )
             self._tx(conn, owner, rid, request_id, "create_run", 1, draft, {"run_id": rid}, now)
@@ -220,7 +230,7 @@ class MasterSuperService:
                     conn.execute(
                         """INSERT INTO ms_components(owner, id, run_id, kind, expression, canonical_expr,
                         canonical_hash, own_only, component_count, usable, stat_members_json, status,
-                        source_kind, origin_ref, created_at) VALUES (?,?,?,?,?,?,?,?,0,0,'[]','STAGED','user','',?)""",
+                        source_kind, origin_ref, created_at) VALUES (?,?,?,?,?,?,?,?,0,0,'[]','STAGED','MANUAL','',?)""",
                         (owner, cid, run_id, kind, expr, expr, _hash(expr), int(own_only), now),
                     )
                     bucket.append(cid)
@@ -318,8 +328,20 @@ class MasterSuperService:
         return resp
 
     def control(self, action: str, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            return self._control(action, run_id, payload)
+
+    def _control(self, action: str, run_id: str, payload: Row) -> Row:
         now = _now()
-        with self.db.connect() as conn:
+        active = self._active_jobs.get(run_id)
+        launch = action in {"start", "resume"} and self.jobs is not None and self.sim is not None
+        pairs = []
+        with self.db.transaction() as conn:
+            if launch and active:
+                run = self.get_run(run_id)
+                round_no = self.list_rounds(run_id)["items"][0]["round_no"]
+                return {"run_id": run_id, "revision": run["revision"], "state": run["state"],
+                        "action": action, "job_id": active, "round_no": round_no, "already_running": True}
             if action == "switch_strategy":
                 owner, rev = self._bump(conn, run_id, payload.get("expected_revision"))
                 strat = str(payload.get("strategy_id") or "staged_grid")
@@ -331,5 +353,177 @@ class MasterSuperService:
                     raise ValueError(f"Unsupported SuperAlpha action: {action}")
                 owner, rev = self._bump(conn, run_id, payload.get("expected_revision"), state=state)
                 resp = {"run_id": run_id, "revision": rev, "state": state, "action": action}
+            if launch:
+                run = self.get_run(run_id)
+                remaining = max(0, run["send_cap"] - run["send_used"])
+                # The active job owns this snapshot. Unfinished pairs stay staged for resume.
+                pairs = conn.execute(
+                    """SELECT p.id AS pair_id, p.scope_id, s.*, sel.expression AS selection, cmb.expression AS combo
+                    FROM ms_pairs p JOIN ms_run_scopes s
+                      ON (s.owner,s.run_id,s.id)=(p.owner,p.run_id,p.scope_id)
+                    JOIN ms_components sel ON (sel.owner,sel.run_id,sel.id)=(p.owner,p.run_id,p.selection_id)
+                    JOIN ms_components cmb ON (cmb.owner,cmb.run_id,cmb.id)=(p.owner,p.run_id,p.combo_id)
+                    WHERE p.owner=? AND p.run_id=? AND p.state='STAGED'
+                    ORDER BY p.added_at,p.rowid LIMIT ?""", (owner, run_id, remaining),
+                ).fetchall()
+                if pairs:
+                    concurrency = min(SUPER_MAX_CONCURRENCY, int(
+                        payload.get("concurrency") or run["policy"].get("concurrency") or 2
+                    ))
+                    round_no = conn.execute(
+                        "SELECT coalesce(max(round_no),0)+1 FROM ms_rounds WHERE owner=? AND run_id=?",
+                        (owner, run_id),
+                    ).fetchone()[0]
+                    round_id = f"msr_{uuid4().hex[:12]}"
+                    conn.execute(
+                        """INSERT INTO ms_rounds(owner,id,run_id,round_no,config_version,quote_id,
+                        state,summary_json,created_at) VALUES (?,?,?,?,?,?,'OPEN','{}',?)""",
+                        (owner, round_id, run_id, round_no, run["config_version"],
+                         payload.get("quote_id") or f"msq_{uuid4().hex[:12]}", now),
+                    )
+                    resp["round_no"] = round_no
+                else:
+                    conn.execute("UPDATE ms_runs SET state='COMPLETED' WHERE id=?", (run_id,))
+                    resp["state"] = "COMPLETED"
+            elif active and action in {"pause", "stop"}:
+                resp["cancelled_job_id"] = active
+                # JobRunner can cancel a queued job without ever invoking its callable.
+                if active not in self._started:
+                    conn.execute(
+                        """UPDATE ms_rounds SET state='CLOSED',closed_at=?,summary_json=?
+                        WHERE owner=? AND run_id=? AND state='OPEN'""",
+                        (now, json.dumps({"count": 0, "final_state": state}), owner, run_id),
+                    )
             self._tx(conn, owner, run_id, str(payload.get("request_id") or uuid4().hex), action, rev, payload, resp, now)
-        return resp
+        if active and action in {"pause", "stop"}:
+            self.jobs.cancel(active)
+            if active not in self._started:
+                self._active_jobs.pop(run_id, None)
+        if not pairs:
+            return resp
+
+        summary = {"run_id": run_id, "round_no": round_no, "count": 0, "passed": 0,
+                   "failed": 0, "errors": 0, "send_used": run["send_used"]}
+
+        def task(progress, should_cancel):
+            # Wait for submit() to return and the job ID to be published.
+            with self._lock:
+                if self._active_jobs.get(run_id) != job_id:
+                    return {}
+                self._started.add(job_id)
+            return self._run_round(
+                owner, round_id, job_id, pairs, concurrency, summary, progress, should_cancel,
+            )
+
+        try:
+            job_id = self.jobs.submit("master-super-run", task)
+        except Exception:
+            self._finish_round(owner, round_id, "FAILED", summary)
+            raise
+        self._active_jobs[run_id] = job_id
+        return {**resp, "job_id": job_id}
+
+    def _run_round(
+        self, owner: str, round_id: str, job_id: str, pairs, concurrency: int,
+        summary: Row, progress, should_cancel,
+    ) -> Row:
+        round_no = summary["round_no"]
+
+        def on_item(item, done, total):
+            pair = pairs[item["index"]]
+            status = self._record_item(pair, item, round_no, job_id)
+            summary["count"] += 1
+            summary["send_used"] += 1
+            summary[{"PASS": "passed", "FAIL": "failed", "ERROR": "errors"}[status]] += 1
+            progress(done=done, total=total, message=f"Round {round_no} ({pair['region']}) {status}")
+
+        outcome = "FAILED"
+        try:
+            dispatch_items = [(self._settings(p), p["selection"], p["combo"]) for p in pairs]
+            self.brain.simulate_super_detailed(
+                dispatch_items, concurrency=concurrency, on_item=on_item, should_cancel=should_cancel,
+            )
+            outcome = "COMPLETED"
+        except CancelledError:
+            outcome = "PAUSED"
+        except SessionExpired:
+            outcome = "WAITING_AUTH"
+            raise
+        finally:
+            with self._lock:
+                try:
+                    self._finish_round(owner, round_id, "PAUSED" if should_cancel() else outcome, summary)
+                finally:
+                    self._started.discard(job_id)
+                    self._active_jobs.pop(summary["run_id"], None)
+        return summary
+
+    @staticmethod
+    def _settings(scope) -> Row:
+        return {
+            "instrumentType": scope["instrument"], "region": scope["region"],
+            "delay": scope["delay"], "universe": scope["universe"],
+            "neutralization": scope["neutralization"], "decay": scope["decay"],
+            "truncation": scope["truncation"], "pasteurization": "ON", "unitHandling": "VERIFY",
+            "nanHandling": "OFF", "maxTrade": "OFF", "testPeriod": scope["test_period"],
+            "selectionLimit": scope["selection_limit"], "selectionHandling": scope["selection_handling"],
+            "language": "FASTEXPR", "visualization": False,
+        }
+
+    def _record_item(self, pair, item: Row, round_no: int, job_id: str) -> str:
+        owner, run_id, pair_id = pair["owner"], pair["run_id"], pair["pair_id"]
+        now = _now()
+        with self.db.transaction() as conn:
+            metrics, checks, reasons = {}, [], []
+            if item["ok"] and item["raw"]:
+                _, passed, metrics = self.sim._upsert_alpha(item["raw"], owner)
+            if metrics:
+                status = "PASS" if passed else "FAIL"
+                checks = _extract_checks(item["raw"])
+                for key in ("returns", "drawdown"):
+                    metrics[key] = _extract_metric(item["raw"], key)
+            else:
+                status = "ERROR"
+                reasons = [str(item.get("error") or "MISSING_ALPHA")]
+            conn.execute(
+                "UPDATE ms_pairs SET state=?,reasons_json=? WHERE owner=? AND id=?",
+                ("EVALUATED" if metrics else "QUARANTINED", json.dumps(reasons), owner, pair_id),
+            )
+            conn.execute(
+                """INSERT INTO ms_evaluations(owner,id,run_id,pair_id,scope_id,trial_key,attempt_key,
+                alpha_id,status,metrics_json,checks_json,reasons_json,observed_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (owner, f"mse_{uuid4().hex[:12]}", run_id, pair_id, pair["scope_id"], f"r{round_no}",
+                 f"j{job_id[:8]}", metrics.get("alpha_id"), status, json.dumps(metrics),
+                 json.dumps(checks), json.dumps(reasons), now),
+            )
+            conn.execute(
+                "UPDATE ms_runs SET send_used=send_used+1,updated_at=? WHERE owner=? AND id=?",
+                (now, owner, run_id),
+            )
+        return status
+
+    def _finish_round(self, owner: str, round_id: str, outcome: str, summary: Row) -> None:
+        run_id, now = summary["run_id"], _now()
+        with self.db.transaction() as conn:
+            run = conn.execute(
+                "SELECT state,send_used,send_cap FROM ms_runs WHERE owner=? AND id=?", (owner, run_id),
+            ).fetchone()
+            # The schema stores fatal failures on the round and leaves the run resumable.
+            final = "PAUSED" if outcome == "FAILED" else outcome
+            if run["state"] in {"PAUSED", "STOPPED"}:
+                final = run["state"]
+            elif outcome == "COMPLETED" and run["send_used"] < run["send_cap"] and conn.execute(
+                "SELECT 1 FROM ms_pairs WHERE owner=? AND run_id=? AND state='STAGED' LIMIT 1",
+                (owner, run_id),
+            ).fetchone():
+                final = "PAUSED"
+            summary["final_state"] = final
+            state = "FAILED" if outcome in {"FAILED", "WAITING_AUTH"} else "CLOSED"
+            conn.execute(
+                "UPDATE ms_rounds SET state=?,summary_json=?,closed_at=? WHERE owner=? AND id=?",
+                (state, json.dumps(summary), now, owner, round_id),
+            )
+            _, rev = self._bump(conn, run_id, state=final)
+            self._tx(conn, owner, run_id, uuid4().hex, f"round_{outcome.lower()}", rev,
+                     {"round_id": round_id}, summary, now)
