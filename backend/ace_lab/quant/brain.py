@@ -1,6 +1,7 @@
 """Explicit BRAIN authentication, local session state and HTTP operations."""
 
 import json
+import logging
 import math
 import threading
 import time
@@ -23,6 +24,7 @@ from ace_lab.config import Settings
 from .credentials import CredentialStore, _write_json
 
 _API = "https://api.worldquantbrain.com"
+_log = logging.getLogger(__name__)
 Row = dict[str, Any]
 
 
@@ -619,6 +621,10 @@ class BrainClient:
         if not url.startswith(_API + "/"):
             raise ValueError("Unexpected BRAIN endpoint")
         attempts = max(240, int(max_wait) + 60) if max_wait is not None else 240
+        last_status: int | None = None
+        last_retry_after: str | None = None
+        last_body_len: int = 0
+        polls = 0
         for attempt in range(attempts):
             if should_cancel and should_cancel():
                 raise CancelledError()
@@ -629,6 +635,10 @@ class BrainClient:
             response = client.request(method, url, **kwargs)
             if client is not self._client:
                 raise SessionExpired("Session changed")
+            polls += 1
+            last_status = response.status_code
+            last_retry_after = response.headers.get("Retry-After")
+            last_body_len = len(response.content)
             if response.status_code == 401:
                 with self._lock:
                     if client is self._client:
@@ -652,8 +662,19 @@ class BrainClient:
                 if remaining <= 0:
                     break
                 delay = min(delay, remaining)
+            if polls == 1 and delay > 0:
+                _log.info(
+                    "BRAIN %s %s pending (status=%s retry_after=%s body_len=%d max_wait=%s)",
+                    method, path, last_status, last_retry_after, last_body_len, max_wait,
+                )
             _sleep(delay, should_cancel)
-        if deadline is not None and time.monotonic() >= deadline:
+        timed_out = deadline is not None and time.monotonic() >= deadline
+        _log.warning(
+            "BRAIN %s %s timed out (polls=%d last_status=%s last_retry_after=%s "
+            "body_len=%d max_wait=%s)",
+            method, path, polls, last_status, last_retry_after, last_body_len, max_wait,
+        )
+        if timed_out:
             raise TimeoutError(f"BRAIN request timed out after {max_wait:.1f}s")
         raise TimeoutError("BRAIN polling limit exceeded")
 

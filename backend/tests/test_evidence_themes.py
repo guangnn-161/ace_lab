@@ -1,11 +1,13 @@
 import json
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from threading import Barrier, Event
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import httpx
 import pytest
 from ace_lab.quant import BrainClient, CatalogService, QuantDB
+from ace_lab.quant import brain as brain_module
 from ace_lab.quant.brain import SessionExpired
 from ace_lab.quant.rankings import RankingsService
 from ace_lab.quant.simulate import SimulationService, extract_check_summary
@@ -410,17 +412,161 @@ def test_evidence_fail_fast_uses_submission_check_correlations(sim):
     assert evidence["check_summary"] == extract_check_summary(checks)
 
 
+@pytest.mark.parametrize("saved_self_status", ["ERROR", "PASS"])
+@pytest.mark.parametrize(("self_corr", "skip_prod"), [(-0.7, True), (0.45, False)])
+def test_evidence_skip_checks_fail_fast_uses_fresh_self_corr(
+    sim, saved_self_status, self_corr, skip_prod,
+):
+    checks = [
+        THEME_CHECK,
+        PYRAMID_CHECK,
+        {"name": "SELF_CORRELATION", "result": saved_self_status, "value": 0.9},
+        {"name": "PROD_CORRELATION", "result": "PASS", "value": 0.65},
+        {"name": "POWER_POOL_CORRELATION", "result": "PASS", "value": 0.2},
+        {"name": "LOW_SHARPE", "result": "FAIL"},
+        {"name": "LOW_FITNESS", "result": "PENDING"},
+    ]
+    sim.brain.get_submission_checks.return_value = {"checks": checks}
+    sim.evidence_check(["A"])
+    # The stored column can hold a newer value than the saved check payload.
+    with sim.db.connect() as conn:
+        conn.execute("UPDATE sim_results SET powerpool_corr = 0.25")
+    sim.brain.reset_mock()
+    sim.brain.get_self_corr.return_value = {"alpha_max_self_corr": self_corr}
+    sim.brain.get_prod_corr.return_value = {"alpha_max_prod_corr": 0.5}
+
+    result = sim.evidence_check(["A"], skip_checks=True, fail_fast=True)["results"][0]
+
+    sim.brain.get_submission_checks.assert_not_called()
+    corr_calls = [c[0] for c in sim.brain.method_calls if c[0] != "verified_identity"]
+    assert corr_calls == (["get_self_corr"] if skip_prod else ["get_self_corr", "get_prod_corr"])
+    assert result["skipped"] == ["submission_checks", *(["prod_corr"] if skip_prod else [])]
+    assert (result["self_corr"], result["prod_corr"]) == (self_corr, None if skip_prod else 0.5)
+    assert result["submission_tests"] == checks
+    assert result["theme_multiplier"] == 3.43
+    assert result["themes"] == THEME_CHECK["themes"]
+    assert result["pyramids"] == PYRAMID_CHECK["pyramids"]
+    assert (result["n_fail"], result["n_error"], result["n_pending"]) == (
+        1, int(saved_self_status == "ERROR"), 1,
+    )
+    with sim.db.connect() as conn:
+        row = conn.execute(
+            "SELECT self_corr, prod_corr, powerpool_corr, tests_failed, evidence_json "
+            "FROM sim_results"
+        ).fetchone()
+    assert tuple(row)[:4] == (self_corr, 0.55 if skip_prod else 0.5, 0.25, 1)
+    evidence = json.loads(row[4])
+    assert evidence["submission_tests"] == checks
+    assert evidence["check_summary"] == extract_check_summary(checks)
+    assert evidence["theme_multiplier"] == 3.43
+    assert evidence["themes"] == THEME_CHECK["themes"]
+    assert evidence["pyramids"] == PYRAMID_CHECK["pyramids"]
+    assert evidence["production"]["focus"] == (0.55 if skip_prod else 0.5)
+
+
+def test_evidence_skip_checks_without_fail_fast_fetches_both_correlations(sim):
+    sim.brain.get_self_corr.return_value = {"alpha_max_self_corr": 0.85}
+
+    result = sim.evidence_check(["A"], skip_checks=True, fail_fast=False)["results"][0]
+
+    sim.brain.get_submission_checks.assert_not_called()
+    sim.brain.get_self_corr.assert_called_once()
+    sim.brain.get_prod_corr.assert_called_once()
+    assert result["skipped"] == ["submission_checks"]
+    assert (result["self_corr"], result["prod_corr"]) == (0.85, 0.55)
+
+
+@pytest.mark.parametrize("fail_fast", [False, True])
+def test_evidence_skip_checks_keeps_prior_corr_when_fetches_fail(sim, fail_fast):
+    checks = [
+        {"name": "SELF_CORRELATION", "result": "PASS", "value": 0.95},
+        {"name": "PROD_CORRELATION", "result": "PASS", "value": 0.85},
+    ]
+    sim.brain.get_submission_checks.return_value = {"checks": checks}
+    sim.evidence_check(["A"])
+    sim.brain.reset_mock()
+    sim.brain.get_self_corr.side_effect = TimeoutError("self unavailable")
+    sim.brain.get_prod_corr.side_effect = TimeoutError("prod unavailable")
+
+    result = sim.evidence_check(["A"], skip_checks=True, fail_fast=fail_fast)["results"][0]
+
+    sim.brain.get_submission_checks.assert_not_called()
+    sim.brain.get_self_corr.assert_called_once()
+    sim.brain.get_prod_corr.assert_called_once()
+    assert result["skipped"] == ["submission_checks"]
+    assert result["submission_tests"] == checks
+    assert result["self_corr"] is result["prod_corr"] is None
+    with sim.db.connect() as conn:
+        row = conn.execute("SELECT self_corr, prod_corr FROM sim_results").fetchone()
+    assert tuple(row) == (0.45, 0.55)
+
+
+def test_prod_corr_check_passes_timeout_and_stops_on_cancel(sim):
+    should_cancel = Mock(side_effect=[False, True])
+
+    result = sim.prod_corr_check(["A", "B"], should_cancel=should_cancel, corr_timeout=42.0)
+
+    sim.brain.get_prod_corr.assert_called_once_with("A", should_cancel=should_cancel, max_wait=42.0)
+    assert [item["alpha_id"] for item in result["results"]] == ["A"]
+
+
 @pytest.mark.parametrize(
-    ("params", "timeout", "fail_fast", "concurrency", "corr_concurrency"),
+    ("max_wait", "polls", "message"),
     [
-        ({}, 360.0, False, 2, 1),
-        ({"corr_timeout": 5, "fail_fast": True}, 10.0, True, 2, 1),
-        ({"corr_timeout": 5000, "concurrency": 10, "corr_concurrency": 9}, 900.0, False, 4, 2),
-        ({"corr_timeout": 0, "concurrency": 0, "corr_concurrency": 0}, 10.0, False, 1, 1),
+        (3.0, 2, "BRAIN request timed out after 3.0s"),
+        (None, 240, "BRAIN polling limit exceeded"),
+    ],
+)
+def test_brain_request_logs_pending_and_timeout(
+    settings, monkeypatch, caplog, max_wait, polls, message,
+):
+    now = 0.0
+
+    def sleep(delay, should_cancel):
+        nonlocal now
+        now += delay
+
+    responses = Mock(side_effect=[
+        httpx.Response(202, headers={"Retry-After": "1"}, content=b"wait"),
+        *(
+            httpx.Response(200, headers={"Retry-After": "2"}, content=b"pending")
+            for _ in range(polls - 1)
+        ),
+    ])
+    brain = BrainClient(settings, transport=httpx.MockTransport(responses))
+    monkeypatch.setattr(brain_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(brain_module, "_sleep", sleep)
+    caplog.set_level("INFO", logger=brain_module.__name__)
+    path = "/alphas/A/correlations/prod"
+    try:
+        with pytest.raises(TimeoutError) as exc:
+            brain._request("GET", path, max_wait=max_wait)
+    finally:
+        brain.close()
+
+    assert str(exc.value) == message
+    assert responses.call_count == polls
+    records = [(r.levelname, r.message) for r in caplog.records if r.name == brain_module.__name__]
+    pending = f"BRAIN GET {path} pending (status=202 retry_after=1 body_len=4 max_wait={max_wait})"
+    timeout = (
+        f"BRAIN GET {path} timed out (polls={polls} last_status=200 last_retry_after=2 "
+        f"body_len=7 max_wait={max_wait})"
+    )
+    assert records == [("INFO", pending), ("WARNING", timeout)]
+
+
+@pytest.mark.parametrize(
+    ("params", "timeout", "fail_fast", "concurrency", "corr_concurrency", "skip_checks"),
+    [
+        ({}, 360.0, False, 2, 1, False),
+        ({"corr_timeout": 5, "fail_fast": True}, 10.0, True, 2, 1, False),
+        ({"corr_timeout": 5000, "concurrency": 10, "corr_concurrency": 9}, 900.0, False, 4, 2, False),
+        ({"corr_timeout": 0, "concurrency": 0, "corr_concurrency": 0}, 10.0, False, 1, 1, False),
+        ({"skip_checks": True}, 360.0, False, 2, 1, True),
     ],
 )
 def test_evidence_route_clamps_job_options(
-    client, monkeypatch, params, timeout, fail_fast, concurrency, corr_concurrency,
+    client, monkeypatch, params, timeout, fail_fast, concurrency, corr_concurrency, skip_checks,
 ):
     quant = client.app.state.quant
     submit = Mock(return_value="evidence-job")
@@ -443,5 +589,32 @@ def test_evidence_route_clamps_job_options(
     evidence_check.assert_called_once_with(
         ["A"], 0.8, True, progress=progress, should_cancel=should_cancel,
         concurrency=concurrency, corr_concurrency=corr_concurrency,
-        corr_timeout=timeout, fail_fast=fail_fast,
+        corr_timeout=timeout, fail_fast=fail_fast, skip_checks=skip_checks,
+    )
+
+
+@pytest.mark.parametrize(
+    ("params", "timeout"),
+    [({}, 360.0), ({"corr_timeout": 0}, 10.0), ({"corr_timeout": 5000}, 900.0)],
+)
+def test_prod_corr_route_clamps_timeout(client, monkeypatch, params, timeout):
+    quant = client.app.state.quant
+    submit = Mock(return_value="prod-corr-job")
+    prod_corr_check = Mock()
+    monkeypatch.setattr(quant.jobs, "submit", submit)
+    monkeypatch.setattr(quant.sim, "prod_corr_check", prod_corr_check)
+
+    response = client.post(
+        "/api/studio/analytics/prodcorr", json={"alpha_ids": ["A"], "threshold": 0.8, **params},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"job_id": "prod-corr-job"}
+    submit.assert_called_once()
+    job_name, run = submit.call_args.args
+    assert job_name == "prod-corr"
+    progress, should_cancel = Mock(), Mock()
+    run(progress, should_cancel)
+    prod_corr_check.assert_called_once_with(
+        ["A"], 0.8, progress=progress, should_cancel=should_cancel, corr_timeout=timeout,
     )

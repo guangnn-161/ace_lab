@@ -346,6 +346,7 @@ class QuantEngine:
             corr_timeout = body.get("corr_timeout")
             corr_timeout = max(10.0, min(900.0, float(corr_timeout if corr_timeout is not None else 360.0)))
             fail_fast = bool(body.get("fail_fast", False))
+            skip_checks = bool(body.get("skip_checks", False))
             concurrency = body.get("concurrency")
             concurrency = max(1, min(4, int(concurrency if concurrency is not None else 2)))
             corr_concurrency = body.get("corr_concurrency")
@@ -356,7 +357,7 @@ class QuantEngine:
                     lambda p, c: self.sim.evidence_check(
                         ids, thresh, inc_pnl, progress=p, should_cancel=c,
                         concurrency=concurrency, corr_concurrency=corr_concurrency,
-                        corr_timeout=corr_timeout, fail_fast=fail_fast,
+                        corr_timeout=corr_timeout, fail_fast=fail_fast, skip_checks=skip_checks,
                     ),
                 )
             }
@@ -366,7 +367,18 @@ class QuantEngine:
             body = await request.json()
             ids = body.get("alpha_ids") or []
             thresh = float(body.get("threshold") or 0.7)
-            return {"job_id": self.jobs.submit("prod-corr", lambda p, _c: self.sim.prod_corr_check(ids, thresh, progress=p))}
+            corr_timeout = body.get("corr_timeout")
+            corr_timeout = max(
+                10.0, min(900.0, float(corr_timeout if corr_timeout is not None else 360.0))
+            )
+            return {
+                "job_id": self.jobs.submit(
+                    "prod-corr",
+                    lambda p, _c: self.sim.prod_corr_check(
+                        ids, thresh, progress=p, should_cancel=_c, corr_timeout=corr_timeout,
+                    ),
+                )
+            }
 
         @r.post("/analytics/correlation")
         async def analytics_correlation(request: Request):

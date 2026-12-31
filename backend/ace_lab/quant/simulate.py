@@ -584,6 +584,7 @@ class SimulationService:
         corr_concurrency: int = 1,
         corr_timeout: float = 360.0,
         fail_fast: bool = False,
+        skip_checks: bool = False,
     ) -> dict[str, Any]:
         ids = list(dict.fromkeys(str(a).strip() for a in alpha_ids if str(a).strip()))
         owner = self._owner()
@@ -596,7 +597,15 @@ class SimulationService:
             "prod_corr": self.brain.get_prod_corr,
             "submission_checks": self.brain.get_submission_checks,
         }
-        initial_fetches = {"submission_checks": fetches["submission_checks"]} if fail_fast else fetches
+        if skip_checks:
+            initial_fetches = {} if fail_fast else {
+                "self_corr": fetches["self_corr"],
+                "prod_corr": fetches["prod_corr"],
+            }
+        else:
+            initial_fetches = (
+                {"submission_checks": fetches["submission_checks"]} if fail_fast else fetches
+            )
 
         def cancelled() -> bool:
             return stop.is_set() or (should_cancel is not None and should_cancel())
@@ -617,7 +626,7 @@ class SimulationService:
                 return None
             errors = {}
             fetched = {}
-            pool = ThreadPoolExecutor(max_workers=len(initial_fetches) + bool(include_pnl))
+            pool = ThreadPoolExecutor(max_workers=max(1, len(initial_fetches) + bool(include_pnl)))
             try:
                 futures = {
                     pool.submit(
@@ -655,7 +664,6 @@ class SimulationService:
                 check_block = checks_raw if isinstance(checks_raw, dict) else {}
             checks = check_block.get("checks")
             checks = [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
-            pp_val = _pp_corr_from_checks(checks)
             cs = extract_check_summary(checks)
 
             def fetch_corr(step: str) -> None:
@@ -666,29 +674,34 @@ class SimulationService:
                 except Exception as exc:  # noqa: BLE001 - isolate endpoint failures
                     errors[step] = f"{step}: {type(exc).__name__}: {exc}"
 
-            skipped: list[str] = []
+            skipped = ["submission_checks"] if skip_checks else []
             if fail_fast:
                 if "submission_checks" in fetched and any(
                     c.get("result") in ("FAIL", "ERROR") and c.get("name") not in _NON_QUALITY_FAIL_CHECKS
                     for c in checks
                 ):
                     skipped.extend(("self_corr", "prod_corr"))
-                elif cs["check_self_corr"] is not None:
+                elif not skip_checks and cs["check_self_corr"] is not None:
                     skipped.append("self_corr")
                 else:
                     fetch_corr("self_corr")
 
             self_d = _corr_focus(fetched.get("self_corr", {}), "alpha_min_self_corr", "alpha_max_self_corr")
-            self_val = self_d["focus"] if self_d["focus"] is not None else cs["check_self_corr"]
+            self_val = self_d["focus"]
+            if self_val is None and not skip_checks:
+                self_val = cs["check_self_corr"]
             if fail_fast and "prod_corr" not in skipped:
-                if (self_val is not None and abs(self_val) >= threshold) or cs["check_prod_corr"] is not None:
+                if (self_val is not None and abs(self_val) >= threshold) or (
+                    not skip_checks and cs["check_prod_corr"] is not None
+                ):
                     skipped.append("prod_corr")
                 else:
                     fetch_corr("prod_corr")
 
             prod_d = _corr_focus(fetched.get("prod_corr", {}), "alpha_min_prod_corr", "alpha_max_prod_corr")
-            prod_val = prod_d["focus"] if prod_d["focus"] is not None else cs["check_prod_corr"]
-            telemetry = _check_telemetry(checks, cs, self_val, prod_val, threshold)
+            prod_val = prod_d["focus"]
+            if prod_val is None and not skip_checks:
+                prod_val = cs["check_prod_corr"]
             with write_lock, self.db.connect() as conn:
                 if cancelled():
                     raise CancelledError()
@@ -699,8 +712,15 @@ class SimulationService:
                     f"WHERE {cond} ORDER BY created_at DESC, id DESC LIMIT 1",
                     args,
                 ).fetchone()
+                ev = json.loads(row[1] or "{}") if row and (fetched or skip_checks) else {}
+                if skip_checks:
+                    saved_checks = ev.get("submission_tests")
+                    if isinstance(saved_checks, list):
+                        checks = [c for c in saved_checks if isinstance(c, dict)]
+                        cs = extract_check_summary(checks)
+                pp_val = _pp_corr_from_checks(checks)
+                telemetry = _check_telemetry(checks, cs, self_val, prod_val, threshold)
                 if row and fetched:
-                    ev = json.loads(row[1] or "{}")
                     ev.update(alpha_id=aid, threshold=threshold)
                     stored_self = self_val
                     stored_prod = prod_val
@@ -721,7 +741,7 @@ class SimulationService:
                         (
                             stored_self if stored_self is not None else row[2],
                             stored_prod if stored_prod is not None else row[3],
-                            pp_val if pp_val is not None else row[4],
+                            pp_val if checks_fetched and pp_val is not None else row[4],
                             cs["n_fail"] if checks_fetched else None,
                             json.dumps(ev),
                             row[0],
@@ -781,14 +801,24 @@ class SimulationService:
         out = [completed[aid] for aid in ids if aid in completed]
         return {"results": out, "count": len(out), "threshold": threshold}
 
-    def prod_corr_check(self, alpha_ids: list[str], threshold: float = 0.7, progress=None) -> dict[str, Any]:
+    def prod_corr_check(
+        self,
+        alpha_ids: list[str],
+        threshold: float = 0.7,
+        progress=None,
+        should_cancel=None,
+        corr_timeout: float = 360.0,
+    ) -> dict[str, Any]:
         ids = list(dict.fromkeys(str(a).strip() for a in alpha_ids if str(a).strip()))
         owner = self._owner()
         results = []
         for idx, aid in enumerate(ids):
+            if should_cancel and should_cancel():
+                break
             if progress:
                 progress(done=idx, total=len(ids), message=f"prod-corr {idx + 1}/{len(ids)} · {aid}")
-            dist = _corr_focus(self.brain.get_prod_corr(aid), "alpha_min_prod_corr", "alpha_max_prod_corr")
+            payload = self.brain.get_prod_corr(aid, should_cancel=should_cancel, max_wait=corr_timeout)
+            dist = _corr_focus(payload, "alpha_min_prod_corr", "alpha_max_prod_corr")
             val = dist["focus"]
             ok = val is not None and abs(val) < threshold
             if val is not None:
