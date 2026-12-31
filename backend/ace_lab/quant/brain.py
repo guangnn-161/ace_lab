@@ -692,6 +692,42 @@ class BrainClient:
             should_cancel=should_cancel, max_wait=max_wait,
         ).json()
 
+    def update_alpha_properties(
+        self,
+        alpha_id: str,
+        *,
+        name: str | None = None,
+        category: str | None = None,
+        tags: list[str] | None = None,
+        regular_description: str | None = None,
+        selection_description: str | None = None,
+        combo_description: str | None = None,
+    ) -> Row:
+        aid = str(alpha_id).strip()
+        if not aid:
+            raise ValueError("alpha_id is required")
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = str(name)
+        if category is not None:
+            payload["category"] = str(category)
+        if tags is not None:
+            payload["tags"] = [str(t) for t in tags]
+        if regular_description is not None:
+            payload["regular"] = {"description": str(regular_description)}
+        if selection_description is not None:
+            payload["selection"] = {"description": str(selection_description)}
+        if combo_description is not None:
+            payload["combo"] = {"description": str(combo_description)}
+        if not payload:
+            raise ValueError("at least one property is required")
+        resp = self._request("PATCH", f"/alphas/{aid}", json=payload)
+        try:
+            data = resp.json() if resp.content else None
+        except ValueError:
+            data = None
+        return data if isinstance(data, dict) else {"alpha_id": aid, "status": resp.status_code}
+
     def get_alpha_pnl(self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None) -> Row:
         return _pnl(self._alpha(alpha_id, "recordsets/pnl", should_cancel=should_cancel))
 

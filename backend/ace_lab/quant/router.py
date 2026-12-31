@@ -335,6 +335,22 @@ class QuantEngine:
         def analytics_dossier(alpha_id: str):
             return self.rankings.alpha_dossier(alpha_id, owner=self._owner())
 
+        @r.patch("/analytics/alpha/{alpha_id}/properties")
+        @r.post("/analytics/alpha/{alpha_id}/properties")
+        def analytics_alpha_properties(alpha_id: str, body: dict | None = None):
+            body = body or {}
+            if "tags" in body and not isinstance(body["tags"], list):
+                raise HTTPException(status_code=400, detail="tags must be a list")
+            try:
+                return self.brain.update_alpha_properties(
+                    alpha_id, name=body.get("name"), category=body.get("category"),
+                    tags=body.get("tags"), regular_description=body.get("regular_description"),
+                    selection_description=body.get("selection_description"),
+                    combo_description=body.get("combo_description"),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         @r.post("/analytics/local-corr")
         def analytics_local_corr(req: LocalCorrReq):
             return self.rankings.local_pnl_correlation(req.alpha_ids, req.threshold, owner=self._owner())

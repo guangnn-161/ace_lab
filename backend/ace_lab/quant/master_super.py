@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 import time
 from concurrent.futures import CancelledError
@@ -53,6 +54,19 @@ def _hash(value: Any) -> str:
 
 def _now() -> int:
     return int(time.time())
+
+
+_DESCRIPTION_KEYS = ("selection_description", "combo_description")
+
+
+def _descriptions(*sources: Row) -> dict[str, str]:
+    descriptions = {}
+    for source in sources:
+        for key in _DESCRIPTION_KEYS:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                descriptions[key] = value.strip()
+    return descriptions
 
 
 class MasterSuperService:
@@ -119,7 +133,9 @@ class MasterSuperService:
             raise ValueError(f"Unknown SuperAlpha strategy: {strat}")
         rid = f"ms_{uuid4().hex[:12]}"
         now = _now()
-        policy = draft.get("policy") or draft.get("params") or {}
+        base = draft.get("policy") or draft.get("params") or {}
+        policy = {k: v for k, v in base.items() if k not in _DESCRIPTION_KEYS}
+        policy.update(_descriptions(base, draft))
         scope_keys = ("instrument", "region", "delay", "universe", "neutralization", "decay",
                       "truncation", "selection_limit", "selection_handling", "test_period")
         scopes = draft.get("scopes") or [{k: draft[k] for k in scope_keys if k in draft}]
@@ -222,31 +238,44 @@ class MasterSuperService:
         sel_ids, cmb_ids, pair_ids = [], [], []
         with self.db.connect() as conn:
             owner, rev = self._bump(conn, run_id, payload.get("expected_revision"))
+            if descriptions := _descriptions(payload.get("policy") or {}, payload):
+                conn.execute(
+                    "UPDATE ms_runs SET policy_json=json_patch(policy_json, ?) WHERE owner=? AND id=?",
+                    (json.dumps(descriptions), owner, run_id),
+                )
             if not scope_ids:
                 scope_ids = [r[0] for r in conn.execute("SELECT id FROM ms_run_scopes WHERE run_id = ?", (run_id,))]
             for kind, exprs, bucket in (("SELECTION", sels, sel_ids), ("COMBO", combos, cmb_ids)):
-                for expr in exprs:
+                for expr in dict.fromkeys(exprs):
                     cid = f"cmp_{uuid4().hex[:12]}"
+                    canonical_hash = _hash(expr)
                     conn.execute(
-                        """INSERT INTO ms_components(owner, id, run_id, kind, expression, canonical_expr,
+                        """INSERT OR IGNORE INTO ms_components(owner, id, run_id, kind, expression, canonical_expr,
                         canonical_hash, own_only, component_count, usable, stat_members_json, status,
                         source_kind, origin_ref, created_at) VALUES (?,?,?,?,?,?,?,?,0,0,'[]','STAGED','MANUAL','',?)""",
-                        (owner, cid, run_id, kind, expr, expr, _hash(expr), int(own_only), now),
+                        (owner, cid, run_id, kind, expr, expr, canonical_hash, int(own_only), now),
                     )
-                    bucket.append(cid)
+                    bucket.append(conn.execute(
+                        "SELECT id FROM ms_components WHERE owner=? AND run_id=? AND kind=? AND canonical_hash=?",
+                        (owner, run_id, kind, canonical_hash),
+                    ).fetchone()[0])
             if auto_pair:
                 all_sels = sel_ids or [r[0] for r in conn.execute("SELECT id FROM ms_components WHERE run_id=? AND kind='SELECTION'", (run_id,))]
                 all_cmbs = cmb_ids or [r[0] for r in conn.execute("SELECT id FROM ms_components WHERE run_id=? AND kind='COMBO'", (run_id,))]
-                for sc in scope_ids:
+                for sc in dict.fromkeys(scope_ids):
                     for s_id in all_sels:
                         for c_id in all_cmbs:
                             pid = f"pair_{uuid4().hex[:12]}"
+                            pair_hash = _hash([sc, s_id, c_id])
                             conn.execute(
                                 "INSERT OR IGNORE INTO ms_pairs(owner, id, run_id, scope_id, selection_id, combo_id, pair_hash, state, reasons_json, added_at) "
                                 "VALUES (?,?,?,?,?,?,?,'STAGED','[]',?)",
-                                (owner, pid, run_id, sc, s_id, c_id, _hash([sc, s_id, c_id]), now),
+                                (owner, pid, run_id, sc, s_id, c_id, pair_hash, now),
                             )
-                            pair_ids.append(pid)
+                            pair_ids.append(conn.execute(
+                                "SELECT id FROM ms_pairs WHERE owner=? AND run_id=? AND scope_id=? AND pair_hash=?",
+                                (owner, run_id, sc, pair_hash),
+                            ).fetchone()[0])
             resp = {"run_id": run_id, "revision": rev, "selection_ids": sel_ids, "combo_ids": cmb_ids, "pair_ids": pair_ids}
             self._tx(conn, owner, run_id, str(payload.get("request_id") or uuid4().hex), "stage", rev, payload, resp, now)
         return resp
@@ -367,6 +396,7 @@ class MasterSuperService:
                     ORDER BY p.added_at,p.rowid LIMIT ?""", (owner, run_id, remaining),
                 ).fetchall()
                 if pairs:
+                    descriptions = _descriptions(run["policy"], payload.get("policy") or {}, payload)
                     concurrency = min(SUPER_MAX_CONCURRENCY, int(
                         payload.get("concurrency") or run["policy"].get("concurrency") or 2
                     ))
@@ -412,7 +442,7 @@ class MasterSuperService:
                     return {}
                 self._started.add(job_id)
             return self._run_round(
-                owner, round_id, job_id, pairs, concurrency, summary, progress, should_cancel,
+                owner, round_id, job_id, pairs, concurrency, descriptions, summary, progress, should_cancel,
             )
 
         try:
@@ -425,13 +455,27 @@ class MasterSuperService:
 
     def _run_round(
         self, owner: str, round_id: str, job_id: str, pairs, concurrency: int,
-        summary: Row, progress, should_cancel,
+        descriptions: dict[str, str], summary: Row, progress, should_cancel,
     ) -> Row:
         round_no = summary["round_no"]
 
         def on_item(item, done, total):
             pair = pairs[item["index"]]
             status = self._record_item(pair, item, round_no, job_id)
+            alpha_id = str(item.get("alpha_id") or "").strip()
+            if descriptions and item["ok"] and item.get("error") is None and alpha_id:
+                try:
+                    update = getattr(getattr(self.sim, "brain", None), "update_alpha_properties", None)
+                    if callable(update):
+                        update(
+                            alpha_id,
+                            selection_description=descriptions.get("selection_description"),
+                            combo_description=descriptions.get("combo_description"),
+                        )
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Could not update SuperAlpha %s descriptions", alpha_id, exc_info=True,
+                    )
             summary["count"] += 1
             summary["send_used"] += 1
             summary[{"PASS": "passed", "FAIL": "failed", "ERROR": "errors"}[status]] += 1

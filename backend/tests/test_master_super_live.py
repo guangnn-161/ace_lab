@@ -15,12 +15,17 @@ from ace_lab.quant.simulate import _extract_expr
 class FakeBrain:
     def __init__(self):
         self.posts = []
+        self.patches = []
+        self.patch_response = httpx.Response(204)
         self.lock = threading.Lock()
         self.on_post = None
         self.polls = []
         self.release = threading.Event()
 
     def __call__(self, request):
+        if request.method == "PATCH":
+            self.patches.append((request.url.path, json.loads(request.content)))
+            return self.patch_response
         if request.method == "POST":
             assert request.url.path == "/simulations"
             payload = json.loads(request.content)
@@ -183,6 +188,97 @@ def _stage(ms, selections, **draft):
     run = ms.create_run("create", draft)
     ms.stage(run["id"], {"selections": selections, "combos": ["combo_a()"]})
     return run["id"]
+
+
+def test_stage_reuses_overlapping_components_and_pairs(engine):
+    _, ms, _ = engine
+    run = ms.create_run("create", {"scopes": [{"region": "USA"}, {"region": "HKG"}]})
+    rid = run["id"]
+    first = ms.stage(rid, {"selections": ["own"], "combos": ["combo_a()"],
+                           "scope_ids": run["scope_ids"][:1]})
+    second = ms.stage(rid, {
+        "selections": [" own ", "own", "other"], "combos": ["combo_a()", "rank(alpha)"],
+        "scope_ids": run["scope_ids"] * 2,
+    })
+    assert second["selection_ids"][0] == first["selection_ids"][0]
+    assert second["combo_ids"][0] == first["combo_ids"][0]
+    assert second["pair_ids"][0] == first["pair_ids"][0]
+    components = ms.list_components(rid)["items"]
+    pairs = ms.list_pairs(rid)["items"]
+    assert len(components) == 4 and len(pairs) == 8
+    assert set(second["selection_ids"] + second["combo_ids"]) == {c["id"] for c in components}
+    assert set(second["pair_ids"]) == {p["id"] for p in pairs}
+
+
+def test_update_alpha_properties(engine):
+    quant, _, fake = engine
+    update = quant.brain.update_alpha_properties
+    with pytest.raises(ValueError, match="alpha_id is required"):
+        update("  ", name="test")
+    with pytest.raises(ValueError, match="at least one property is required"):
+        update("abc")
+    assert not fake.patches
+    assert update(" abc ", selection_description="s" * 100, combo_description="c" * 100) == {
+        "alpha_id": "abc", "status": 204,
+    }
+    assert fake.patches == [("/alphas/abc", {
+        "selection": {"description": "s" * 100}, "combo": {"description": "c" * 100},
+    })]
+    fake.patch_response = httpx.Response(200, text="OK")
+    assert update("abc", tags=[]) == {"alpha_id": "abc", "status": 200}
+    assert fake.patches[-1] == ("/alphas/abc", {"tags": []})
+
+
+@pytest.mark.parametrize("method", ["PATCH", "POST"])
+def test_alpha_properties_route(engine, method):
+    quant, _, fake = engine
+    fake.patch_response = httpx.Response(200, json={"id": "abc"})
+    path = "/api/analytics/alpha/abc/properties"
+    with httpx.Client(transport=quant.sync_transport(), base_url="http://quant.local") as client:
+        response = client.request(method, path, json={
+            "name": "example", "category": "VALUE", "tags": ["test"],
+            "regular_description": "r" * 100, "selection_description": "s" * 100,
+            "combo_description": "c" * 100,
+        })
+        assert response.status_code == 200 and response.json() == {"id": "abc"}
+        empty = client.request(method, path, json={})
+        assert empty.status_code == 400 and empty.json()["detail"] == "at least one property is required"
+        assert client.request(method, path, json={"tags": "test"}).status_code == 400
+    assert fake.patches == [("/alphas/abc", {
+        "name": "example", "category": "VALUE", "tags": ["test"],
+        "regular": {"description": "r" * 100}, "selection": {"description": "s" * 100},
+        "combo": {"description": "c" * 100},
+    })]
+
+
+@pytest.mark.parametrize("patch_status", [204, 422])
+def test_live_descriptions_preserve_receipt(engine, caplog, patch_status):
+    quant, ms, fake = engine
+    fake.patch_response = httpx.Response(patch_status)
+    run = ms.create_run("create", {
+        "policy": {"selection_description": "s" * 100, "concurrency": 1},
+        "combo_description": "c" * 100,
+    })
+    rid = run["id"]
+    assert run["policy"]["combo_description"] == "c" * 100
+    ms.stage(rid, {"selections": ["own", "invalid"], "combos": ["combo_a()"],
+                   "combo_description": "b" * 100})
+    job = _wait(quant, ms.control("start", rid, {"selection_description": "a" * 100}))
+    assert ms.get_run(rid)["policy"] == {
+        "selection_description": "s" * 100, "combo_description": "b" * 100, "concurrency": 1,
+    }
+    assert fake.patches == [("/alphas/0", {
+        "selection": {"description": "a" * 100}, "combo": {"description": "b" * 100},
+    })]
+    if patch_status == 422:
+        assert "422" in caplog.text
+    summary = json.loads(job["result_json"])
+    assert summary["passed"] == 1 and summary["errors"] == 1 and summary["send_used"] == 2
+    evaluations = {e["status"]: e for e in ms.list_evaluations(rid)["items"]}
+    assert evaluations["PASS"]["alpha_id"] == "0"
+    assert json.loads(evaluations["ERROR"]["reasons_json"]) == ["HTTP_422"]
+    with quant.db.connect() as db:
+        assert db.execute("SELECT alpha_id FROM sim_results").fetchone()[0] == "0"
 
 
 def test_live_round(engine):
