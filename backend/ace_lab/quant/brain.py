@@ -618,7 +618,8 @@ class BrainClient:
         url = urljoin(_API, path)
         if not url.startswith(_API + "/"):
             raise ValueError("Unexpected BRAIN endpoint")
-        for attempt in range(240):
+        attempts = max(240, int(max_wait) + 60) if max_wait is not None else 240
+        for attempt in range(attempts):
             if should_cancel and should_cancel():
                 raise CancelledError()
             if client is not self._client:

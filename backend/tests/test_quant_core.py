@@ -170,3 +170,25 @@ def test_session_verification(tmp_path: Path):
     assert len(warmed) == 2
     restored.sign_out()
     assert not restored.session_status()["ok"] and restored.verified_identity() is None
+
+
+def test_request_scales_polling_attempts_for_max_wait(tmp_path: Path, monkeypatch):
+    import ace_lab.quant.brain as brain_mod
+
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls <= 260:
+            return httpx.Response(200, headers={"Retry-After": "1.0"})
+        return httpx.Response(200, json={"alpha_max_prod_corr": 0.42})
+
+    monkeypatch.setattr(brain_mod, "_sleep", lambda _delay, _cancel=None: None)
+    brain = BrainClient(Settings(home=tmp_path / ".ace-lab"), transport=httpx.MockTransport(handler))
+    try:
+        res = brain.get_prod_corr("A1", max_wait=360.0)
+        assert res == {"alpha_max_prod_corr": 0.42}
+        assert calls == 261
+    finally:
+        brain.close()
