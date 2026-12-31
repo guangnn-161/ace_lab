@@ -236,7 +236,7 @@ def test_evidence_runs_alphas_and_pnl_in_parallel_and_returns_input_order(sim):
     sim.brain.get_alpha_pnl.side_effect = fetch(pnl)
     sim.brain.get_alpha_yearly.return_value = {}
 
-    result = sim.evidence_check(["A", "B"], 0.7, True, progress, None, concurrency=2)
+    result = sim.evidence_check(["A", "B"], 0.7, True, progress, None, concurrency=2, corr_concurrency=4)
 
     assert [item["alpha_id"] for item in result["results"]] == ["A", "B"]
     assert all("error" not in item for item in result["results"])
@@ -304,7 +304,7 @@ def test_evidence_propagates_fatal_fetch_errors_without_waiting_for_slow_alpha(s
     sim.brain.get_prod_corr.side_effect = prod_corr
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
-            sim.evidence_check, ["A", "B", "C"], should_cancel=stop.is_set, concurrency=2
+            sim.evidence_check, ["A", "B", "C"], should_cancel=stop.is_set, concurrency=2, corr_concurrency=4
         )
         try:
             with pytest.raises(error, match="fatal fetch"):

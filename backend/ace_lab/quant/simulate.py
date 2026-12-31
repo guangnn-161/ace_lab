@@ -577,13 +577,15 @@ class SimulationService:
         progress=None,
         should_cancel=None,
         *,
-        concurrency: int = 4,
-        corr_timeout: float = 120.0,
+        concurrency: int = 2,
+        corr_concurrency: int = 1,
+        corr_timeout: float = 180.0,
     ) -> dict[str, Any]:
         ids = list(dict.fromkeys(str(a).strip() for a in alpha_ids if str(a).strip()))
         owner = self._owner()
         write_lock = threading.Lock()
         progress_lock = threading.Lock()
+        corr_sem = threading.Semaphore(max(1, corr_concurrency))
         stop = threading.Event()
         fetches = {
             "self_corr": self.brain.get_self_corr,
@@ -594,6 +596,17 @@ class SimulationService:
         def cancelled() -> bool:
             return stop.is_set() or (should_cancel is not None and should_cancel())
 
+        def run_corr(fetch, aid: str):
+            while not corr_sem.acquire(timeout=0.25):
+                if cancelled():
+                    raise CancelledError()
+            try:
+                if cancelled():
+                    raise CancelledError()
+                return fetch(aid, should_cancel=cancelled, max_wait=corr_timeout)
+            finally:
+                corr_sem.release()
+
         def check_alpha(aid: str) -> dict[str, Any] | None:
             if cancelled():
                 return None
@@ -602,7 +615,11 @@ class SimulationService:
             pool = ThreadPoolExecutor(max_workers=len(fetches) + bool(include_pnl))
             try:
                 futures = {
-                    pool.submit(fetch, aid, should_cancel=cancelled, max_wait=corr_timeout): step
+                    pool.submit(
+                        (lambda f=fetch: run_corr(f, aid))
+                        if step in ("self_corr", "prod_corr")
+                        else (lambda f=fetch: f(aid, should_cancel=cancelled, max_wait=corr_timeout))
+                    ): step
                     for step, fetch in fetches.items()
                 }
                 if include_pnl:
