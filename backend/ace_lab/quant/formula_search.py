@@ -67,7 +67,7 @@ EVOLVE = ("path_relink", "vns", "tpe_tune", "rescue_tuner")
 @dataclass(frozen=True)
 class FormulaSpec:
     version: int = 1
-    count: int = 60
+    count: int = 100
     max_new_trials: InitVar[int | None] = None
     pack_multiple: int = 10
     strategy: str = "auto"
@@ -105,7 +105,7 @@ class FormulaSpec:
             )
         ):
             raise ValueError("Expected integer budgets")
-        object.__setattr__(self, "count", max(1, min(200, count)))
+        object.__setattr__(self, "count", max(1, min(500, count)))
         if self.version != 1 or self.strategy not in ("auto", "evolution", *SEEDS, *EVOLVE):
             raise ValueError("Unsupported formula version or strategy")
         if self.field_novelty not in ("any", "platform_virgin", "locally_untested"):

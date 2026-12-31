@@ -17,7 +17,7 @@ references:
 Coordinate Regular, Power Pool, and ATOM research through Master Regular.
 - Start with `ace_lab_lab_overview` and `ace_lab_master_runs` to load state, revision, and balances.
 - Reuse historical `sim_results`, `trials`, and `mp_evaluation` via dry-run preview before importing.
-- Generate and stage via `ace_lab_master_feed(..., spec={...})` using constraints only. Aim for 60–100 candidates in multiples of 10 and let ACE Lab pack and dispatch them with adaptive concurrency.
+- Generate and stage via `ace_lab_master_feed(..., spec={...})` using constraints only. Size every batch to saturate multi-sim: >=100 candidates per scope (multiples of 10, up to 500 per feed) so all 10-pack concurrent slots stay full.
 - The `sim_trial_ledger` filters duplicates per effective setting. Use a distinct setting for an intentional new trial.
 - Load [payload recipes](references/payload-recipes.md) before drafting JSON payloads and [run safety](references/run-safety.md) before quoting or recovering errors.
 - ZERO auto-submit: never submit or confirm review. Only a human submits outside ACE Lab.

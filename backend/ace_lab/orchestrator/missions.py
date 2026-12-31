@@ -20,7 +20,7 @@ MISSION_BLUEPRINTS: list[dict[str, Any]] = [
         "target_view": "master",
         "playbooks": ["wqb-data-discovery", "wqb-fastexpr-architect", "wqb-master-regular"],
         "summary": "Virgin fields → PP-budget FastExpr (≤8 ops, ≤3 fields) → Master Regular quote",
-        "default_send_cap": 20,
+        "default_send_cap": 100,
     },
     {
         "id": "regular_evolve",
@@ -29,7 +29,7 @@ MISSION_BLUEPRINTS: list[dict[str, Any]] = [
         "target_view": "master",
         "playbooks": ["wqb-master-regular", "wqb-fastexpr-architect"],
         "summary": "Import history + feed → forge/memetic/evolution → preflight & quote",
-        "default_send_cap": 25,
+        "default_send_cap": 100,
     },
     {
         "id": "atom_single_dataset",
@@ -38,7 +38,7 @@ MISSION_BLUEPRINTS: list[dict[str, Any]] = [
         "target_view": "master",
         "playbooks": ["wqb-data-discovery", "wqb-master-regular"],
         "summary": "Lock 1 dataset (same_dataset_only) → distinct signals → ATOM draft & quote",
-        "default_send_cap": 20,
+        "default_send_cap": 100,
     },
     {
         "id": "super_alpha_combo",
@@ -47,7 +47,7 @@ MISSION_BLUEPRINTS: list[dict[str, Any]] = [
         "target_view": "super",
         "playbooks": ["wqb-master-super"],
         "summary": "Vocab → Selection (≥10) + Combo → 0-spend Source Manifest → Super quote",
-        "default_send_cap": 12,
+        "default_send_cap": 20,
     },
     {
         "id": "rescue_and_tune",
@@ -56,7 +56,7 @@ MISSION_BLUEPRINTS: list[dict[str, Any]] = [
         "target_view": "master",
         "playbooks": ["wqb-simulation-tuner", "wqb-master-regular"],
         "summary": "Mine near-miss sim_results → rescue_tuner / closed_loop repairs → quote",
-        "default_send_cap": 15,
+        "default_send_cap": 100,
     },
     {
         "id": "submission_prep",
@@ -137,6 +137,8 @@ def _round_prompt(mission: Row, result: Row) -> str:
         "Inspect ace_lab_master_evaluations and ace_lab_alpha_leaderboard. Check whether the "
         "mission target is met. If unmet and budget remains, use only "
         "ace_lab_master_feed(..., spec={\"strategy\":\"evolution\"}) for the next round. "
+        "Size every ace_lab_master_feed batch to saturate multi-sim: >=100 per active scope "
+        "in multiples of 10, up to remaining send_cap. "
         "Never hand-write FastExpr. Review the staged count, "
         "then propose ace_lab_master_propose_resume through Approvals. "
         "ZERO_AUTO_SUBMIT — never submit, dispatch or confirm directly."

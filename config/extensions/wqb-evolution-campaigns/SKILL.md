@@ -9,4 +9,4 @@ references: [references/campaign-and-controller-guide.md]
 ---
 Load `ace_lab_playbook({"name":"wqb-evolution-campaigns"})` on demand. Read references with `ace_lab_skill`. Respect the thread's access ceiling.
 
-Drive native, zero-LLM Master Regular search with `ace_lab_master_feed(..., spec={...})` or optional `policy.auto_feed_spec`. The engine allocates formulas, mates diverse elites, and tunes settings from recorded evidence. For SuperAlpha campaigns use `ace_lab_super_strategies` and `ace_lab_super_runs`.
+Drive native, zero-LLM Master Regular search with `ace_lab_master_feed(..., spec={...})` or optional `policy.auto_feed_spec`. Use >=100 candidates per scope in multiples of 10 to saturate multi-sim. The engine allocates formulas, mates diverse elites, and tunes settings from recorded evidence. For SuperAlpha campaigns use `ace_lab_super_strategies` and `ace_lab_super_runs`.

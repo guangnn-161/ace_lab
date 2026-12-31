@@ -6,6 +6,7 @@ from dataclasses import FrozenInstanceError
 
 import httpx
 import pytest
+from ace_lab.orchestrator.missions import MISSION_BLUEPRINTS
 from ace_lab.quant.db import QuantDB
 from ace_lab.quant.evolution import MapElitesArchive, ThompsonBandit, TPEConfigurator, rescue_tuner
 from ace_lab.quant.fastexpr import validate_expression
@@ -337,11 +338,26 @@ def test_composite_rotates_sizes_and_backfill_across_datasets(lab):
     assert len(starts) >= 3
 
 
+def test_master_run_send_cap_defaults(lab):
+    _, mr, _ = lab
+    scopes = [{"region": region} for region in ("USA", "TWN", "HKG", "EUR", "GLB", "ASI")]
+    assert mr.create_run("default", {})["send_cap"] == 100
+    assert mr.create_run("three", {"scopes": scopes[:3], "send_cap": None})["send_cap"] == 300
+    assert mr.create_run("six", {"scopes": scopes})["send_cap"] == 500
+    assert mr.create_run("explicit", {"scopes": scopes, "send_cap": 12})["send_cap"] == 12
+
+
+def test_master_mission_send_cap_defaults():
+    caps = {blueprint["id"]: blueprint["default_send_cap"] for blueprint in MISSION_BLUEPRINTS}
+    for mission_id in ("power_pool_hunt", "regular_evolve", "atom_single_dataset", "rescue_and_tune"):
+        assert caps[mission_id] >= 100 and caps[mission_id] % 10 == 0
+
+
 def test_defaults_and_filters(lab):
     q, mr, fake = lab
     rid = mr.create_run("r", {})["id"]
-    assert FormulaSpec.from_dict({}).count == 60
-    assert FormulaSpec.from_dict({"max_new_trials": 999}).count == 200
+    assert FormulaSpec.from_dict({}).count == 100
+    assert FormulaSpec.from_dict({"max_new_trials": 999}).count == 500
     assert FormulaSpec(count=-1).count == 1
     for invalid in (
         {"max_ops": 33},
@@ -352,7 +368,7 @@ def test_defaults_and_filters(lab):
     ):
         with pytest.raises(ValueError):
             FormulaSpec.from_dict(invalid)
-    assert len(mr.feed(rid, {"preview": True})["items"]) == 60
+    assert len(mr.feed(rid, {"preview": True})["items"]) == 100
     data = mr.feed(
         rid,
         {

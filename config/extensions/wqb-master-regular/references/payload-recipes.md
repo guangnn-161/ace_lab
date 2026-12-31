@@ -11,7 +11,7 @@ Use these exact JSON shapes when calling `ace_lab_master_*` tools. Always supply
     "strategy_id": "staged_batch",
     "seed": 42,
     "track": "REGULAR",
-    "send_cap": 20,
+    "send_cap": 100,
     "catalog_cap": 10,
     "max_rounds": 3,
     "scopes": [
@@ -59,7 +59,7 @@ Optional `draft.policy.auto_feed_spec` takes the same constraint object as the f
   "preview": true,
   "spec": {
     "strategy": "auto",
-    "count": 60,
+    "count": 100,
     "pack_multiple": 10,
     "max_ops": 6,
     "single_dataset": true,
@@ -71,7 +71,7 @@ Optional `draft.policy.auto_feed_spec` takes the same constraint object as the f
 ```
 
 Supported `spec.strategy` values are `auto`, `forge`, `ortho_inner_rank`, `composite`, `group_neutral`, `evolution`, `path_relink`, `vns`, `tpe_tune`, and `rescue_tuner`.
-Choose `count` from 60–100 in multiples of 10 and set `max_ops >= 9` for `composite`. Empty ID lists enable catalog discovery. Set `field_novelty` to `platform_virgin` or `locally_untested` only when the hypothesis calls for it.
+Size every batch to >=100 per scope in multiples of 10 (up to 500 per feed) to saturate 10-pack multi-sim slots. Set `max_ops >= 9` for `composite`. Empty ID lists enable catalog discovery. Set `field_novelty` to `platform_virgin` or `locally_untested` only when the hypothesis calls for it.
 Stage with `preview: false`, a fresh `request_id`, and the current revision. Repeat trials of the same canonical AST require different effective settings by default.
 
 ## `ace_lab_master_import_history`

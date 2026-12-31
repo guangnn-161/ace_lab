@@ -128,7 +128,6 @@ class MasterRegularService:
         rid = f"mr_{uuid4().hex[:12]}"
         now = _now()
         track = str(draft.get("track") or "REGULAR").upper()
-        send_cap = int(draft["send_cap"] if draft.get("send_cap") is not None else 20)
         catalog_cap = int(draft.get("catalog_cap") or 10)
         policy = draft.get("policy") or draft.get("params") or {}
         project_ref = str(draft.get("project_ref") or "ace-lab")
@@ -141,6 +140,11 @@ class MasterRegularService:
                 "settings": draft.get("settings") or {},
             }
         ]
+        send_cap = (
+            int(draft["send_cap"])
+            if draft.get("send_cap") is not None
+            else min(500, max(100, 100 * len(scopes)))
+        )
         with self.db.connect() as conn:
             conn.execute(
                 """INSERT INTO mr_runs(owner, id, project_ref, state, revision, strategy_id,
