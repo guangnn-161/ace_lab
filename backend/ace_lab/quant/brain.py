@@ -402,7 +402,7 @@ class BrainClient:
                 raise SessionExpired("Invalid verification ticket")
             client, url = self._client, self._ticket["url"]
         response = client.post(url)
-        if response.status_code in (202, 401):
+        if response.status_code in (202, 401, 403):
             return {**self.login_status(), "state": "pending"}
         response.raise_for_status()
         return self._adopt(client, response)

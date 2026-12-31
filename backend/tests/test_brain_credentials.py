@@ -146,6 +146,36 @@ def test_biometric_login(settings, store, forget):
     brain.close()
 
 
+def test_biometric_login_403_returns_pending(settings, store):
+    polls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal polls
+        if request.method == "POST" and request.url.path == "/authentication":
+            return httpx.Response(401, headers={"Location": "/authentication/persona?inquiry=inq_1"})
+        if request.method == "POST" and request.url.path == "/authentication/persona":
+            polls += 1
+            if polls == 1:
+                return httpx.Response(403)
+            return httpx.Response(201, json={"user": {"id": "U1"}, "token": {"expiry": 3600}})
+        if request.method == "OPTIONS" and request.url.path == "/simulations":
+            return httpx.Response(200, json={"records": []})
+        return httpx.Response(404)
+
+    brain = BrainClient(settings, transport=httpx.MockTransport(handler))
+    ticket = brain.begin_login(EMAIL, PASSWORD, remember=True)
+    assert ticket["state"] == "biometrics"
+    pending = brain.complete_login(ticket["ticket_id"])
+    assert pending["state"] == "pending" and not pending["ok"]
+    assert pending["ticket_id"] == ticket["ticket_id"]
+    assert brain._pending_save == (EMAIL, PASSWORD)
+    assert store.load() is None
+    done = brain.complete_login(ticket["ticket_id"])
+    assert done["ok"] and done["credentials_saved"]
+    assert store.load() == (EMAIL, PASSWORD)
+    brain.close()
+
+
 @pytest.mark.parametrize(
     "status,location,error",
     [
