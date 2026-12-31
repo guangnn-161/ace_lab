@@ -332,3 +332,116 @@ def test_evidence_should_cancel_stops_dispatching_alphas(sim):
     for fetch in (sim.brain.get_self_corr, sim.brain.get_prod_corr, sim.brain.get_submission_checks):
         fetch.assert_called_once()
         assert fetch.call_args.args == ("A",)
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "skip_corr"),
+    [
+        ("LOW_SUB_UNIVERSE_SHARPE", "FAIL", True),
+        ("LOW_SUB_UNIVERSE_SHARPE", "ERROR", True),
+        ("REGULAR_SUBMISSION", "FAIL", False),
+    ],
+)
+def test_evidence_fail_fast_quality_checks(sim, name, status, skip_corr):
+    sim.brain.get_submission_checks.return_value = {"checks": [{"name": name, "result": status}]}
+
+    result = sim.evidence_check(["A"], fail_fast=True)["results"][0]
+
+    assert sim.brain.get_submission_checks.call_args.kwargs["max_wait"] == 360.0
+    assert "error" not in result
+    assert result["all_checks_pass"] is False
+    if skip_corr:
+        sim.brain.get_self_corr.assert_not_called()
+        sim.brain.get_prod_corr.assert_not_called()
+        assert result["skipped"] == ["self_corr", "prod_corr"]
+    else:
+        sim.brain.get_self_corr.assert_called_once()
+        sim.brain.get_prod_corr.assert_called_once()
+        assert "skipped" not in result
+
+
+def test_evidence_fail_fast_self_corr_preserves_saved_prod_corr(sim):
+    production = {"min": -0.2, "max": 0.6, "focus": 0.6}
+    with sim.db.connect() as conn:
+        conn.execute(
+            "UPDATE sim_results SET prod_corr = 0.6, evidence_json = ? WHERE alpha_id = 'A'",
+            (json.dumps({"production": production}),),
+        )
+    sim.brain.get_self_corr.return_value = {"alpha_max_self_corr": 0.85}
+
+    result = sim.evidence_check(["A"], threshold=0.70, fail_fast=True)["results"][0]
+
+    sim.brain.get_self_corr.assert_called_once()
+    sim.brain.get_prod_corr.assert_not_called()
+    assert result["skipped"] == ["prod_corr"]
+    assert result["self_corr"] == 0.85
+    assert result["prod_corr"] is None
+    assert result["all_checks_pass"] is False
+    assert "error" not in result
+    with sim.db.connect() as conn:
+        self_corr, prod_corr, raw = conn.execute(
+            "SELECT self_corr, prod_corr, evidence_json FROM sim_results WHERE alpha_id = 'A'"
+        ).fetchone()
+    assert (self_corr, prod_corr) == (0.85, 0.6)
+    assert json.loads(raw)["production"] == production
+
+
+def test_evidence_fail_fast_uses_submission_check_correlations(sim):
+    checks = [
+        {"name": "SELF_CORRELATION", "result": "PASS", "value": 0.0},
+        {"name": "PROD_CORRELATION", "result": "PASS", "value": -0.55},
+    ]
+    sim.brain.get_submission_checks.return_value = {"is": {"checks": checks}}
+
+    result = sim.evidence_check(["A"], fail_fast=True)["results"][0]
+
+    sim.brain.get_self_corr.assert_not_called()
+    sim.brain.get_prod_corr.assert_not_called()
+    assert result["skipped"] == ["self_corr", "prod_corr"]
+    assert (result["self_corr"], result["prod_corr"]) == (0.0, -0.55)
+    assert result["all_checks_pass"] is True
+    with sim.db.connect() as conn:
+        self_corr, prod_corr, raw = conn.execute(
+            "SELECT self_corr, prod_corr, evidence_json FROM sim_results WHERE alpha_id = 'A'"
+        ).fetchone()
+    assert (self_corr, prod_corr) == (0.0, -0.55)
+    evidence = json.loads(raw)
+    assert evidence["submission_tests"] == checks
+    assert evidence["check_summary"] == extract_check_summary(checks)
+
+
+@pytest.mark.parametrize(
+    ("params", "timeout", "fail_fast", "concurrency", "corr_concurrency"),
+    [
+        ({}, 360.0, False, 2, 1),
+        ({"corr_timeout": 5, "fail_fast": True}, 10.0, True, 2, 1),
+        ({"corr_timeout": 5000, "concurrency": 10, "corr_concurrency": 9}, 900.0, False, 4, 2),
+        ({"corr_timeout": 0, "concurrency": 0, "corr_concurrency": 0}, 10.0, False, 1, 1),
+    ],
+)
+def test_evidence_route_clamps_job_options(
+    client, monkeypatch, params, timeout, fail_fast, concurrency, corr_concurrency,
+):
+    quant = client.app.state.quant
+    submit = Mock(return_value="evidence-job")
+    evidence_check = Mock()
+    monkeypatch.setattr(quant.jobs, "submit", submit)
+    monkeypatch.setattr(quant.sim, "evidence_check", evidence_check)
+
+    response = client.post(
+        "/api/studio/analytics/evidence",
+        json={"alpha_ids": ["A"], "threshold": 0.8, "include_pnl": True, **params},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"job_id": "evidence-job"}
+    submit.assert_called_once()
+    job_name, run = submit.call_args.args
+    assert job_name == "alpha-evidence"
+    progress, should_cancel = Mock(), Mock()
+    run(progress, should_cancel)
+    evidence_check.assert_called_once_with(
+        ["A"], 0.8, True, progress=progress, should_cancel=should_cancel,
+        concurrency=concurrency, corr_concurrency=corr_concurrency,
+        corr_timeout=timeout, fail_fast=fail_fast,
+    )

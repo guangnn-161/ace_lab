@@ -28,6 +28,9 @@ from .rankings import RankingsService, _finite, _pnl_dates
 from .trial_ledger import TrialLedger
 
 _TERMINAL = {"PASS", "FAIL", "WARNING"}
+_NON_QUALITY_FAIL_CHECKS = frozenset({
+    "REGULAR_SUBMISSION", "SELF_CORRELATION", "PROD_CORRELATION", "POWER_POOL_CORRELATION",
+})
 
 
 def _parse_ts(raw: Any) -> float:
@@ -579,7 +582,8 @@ class SimulationService:
         *,
         concurrency: int = 2,
         corr_concurrency: int = 1,
-        corr_timeout: float = 180.0,
+        corr_timeout: float = 360.0,
+        fail_fast: bool = False,
     ) -> dict[str, Any]:
         ids = list(dict.fromkeys(str(a).strip() for a in alpha_ids if str(a).strip()))
         owner = self._owner()
@@ -592,6 +596,7 @@ class SimulationService:
             "prod_corr": self.brain.get_prod_corr,
             "submission_checks": self.brain.get_submission_checks,
         }
+        initial_fetches = {"submission_checks": fetches["submission_checks"]} if fail_fast else fetches
 
         def cancelled() -> bool:
             return stop.is_set() or (should_cancel is not None and should_cancel())
@@ -612,7 +617,7 @@ class SimulationService:
                 return None
             errors = {}
             fetched = {}
-            pool = ThreadPoolExecutor(max_workers=len(fetches) + bool(include_pnl))
+            pool = ThreadPoolExecutor(max_workers=len(initial_fetches) + bool(include_pnl))
             try:
                 futures = {
                     pool.submit(
@@ -620,7 +625,7 @@ class SimulationService:
                         if step in ("self_corr", "prod_corr")
                         else (lambda f=fetch: f(aid, should_cancel=cancelled, max_wait=corr_timeout))
                     ): step
-                    for step, fetch in fetches.items()
+                    for step, fetch in initial_fetches.items()
                 }
                 if include_pnl:
                     futures[pool.submit(
@@ -644,8 +649,6 @@ class SimulationService:
                 # In-flight polls observe the stop event after a fatal error reaches the caller.
                 pool.shutdown(wait=False, cancel_futures=True)
 
-            self_d = _corr_focus(fetched.get("self_corr", {}), "alpha_min_self_corr", "alpha_max_self_corr")
-            prod_d = _corr_focus(fetched.get("prod_corr", {}), "alpha_min_prod_corr", "alpha_max_prod_corr")
             checks_raw = fetched.get("submission_checks", {})
             check_block = checks_raw.get("is") if isinstance(checks_raw, dict) else None
             if not isinstance(check_block, dict):
@@ -654,7 +657,36 @@ class SimulationService:
             checks = [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
             pp_val = _pp_corr_from_checks(checks)
             cs = extract_check_summary(checks)
+
+            def fetch_corr(step: str) -> None:
+                try:
+                    fetched[step] = run_corr(fetches[step], aid)
+                except (SessionExpired, CancelledError):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - isolate endpoint failures
+                    errors[step] = f"{step}: {type(exc).__name__}: {exc}"
+
+            skipped: list[str] = []
+            if fail_fast:
+                if "submission_checks" in fetched and any(
+                    c.get("result") in ("FAIL", "ERROR") and c.get("name") not in _NON_QUALITY_FAIL_CHECKS
+                    for c in checks
+                ):
+                    skipped.extend(("self_corr", "prod_corr"))
+                elif cs["check_self_corr"] is not None:
+                    skipped.append("self_corr")
+                else:
+                    fetch_corr("self_corr")
+
+            self_d = _corr_focus(fetched.get("self_corr", {}), "alpha_min_self_corr", "alpha_max_self_corr")
             self_val = self_d["focus"] if self_d["focus"] is not None else cs["check_self_corr"]
+            if fail_fast and "prod_corr" not in skipped:
+                if (self_val is not None and abs(self_val) >= threshold) or cs["check_prod_corr"] is not None:
+                    skipped.append("prod_corr")
+                else:
+                    fetch_corr("prod_corr")
+
+            prod_d = _corr_focus(fetched.get("prod_corr", {}), "alpha_min_prod_corr", "alpha_max_prod_corr")
             prod_val = prod_d["focus"] if prod_d["focus"] is not None else cs["check_prod_corr"]
             telemetry = _check_telemetry(checks, cs, self_val, prod_val, threshold)
             with write_lock, self.db.connect() as conn:
@@ -704,6 +736,8 @@ class SimulationService:
                 "prod_corr": prod_val,
                 **telemetry,
             }
+            if skipped:
+                result["skipped"] = skipped
             if errors:
                 result["error"] = "; ".join(errors[step] for step in fetches if step in errors)
             return result

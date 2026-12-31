@@ -343,7 +343,23 @@ class QuantEngine:
             ids = body.get("alpha_ids") or []
             thresh = float(body.get("threshold") or 0.7)
             inc_pnl = bool(body.get("include_pnl", False))
-            return {"job_id": self.jobs.submit("alpha-evidence", lambda p, c: self.sim.evidence_check(ids, thresh, inc_pnl, progress=p, should_cancel=c))}
+            corr_timeout = body.get("corr_timeout")
+            corr_timeout = max(10.0, min(900.0, float(corr_timeout if corr_timeout is not None else 360.0)))
+            fail_fast = bool(body.get("fail_fast", False))
+            concurrency = body.get("concurrency")
+            concurrency = max(1, min(4, int(concurrency if concurrency is not None else 2)))
+            corr_concurrency = body.get("corr_concurrency")
+            corr_concurrency = max(1, min(2, int(corr_concurrency if corr_concurrency is not None else 1)))
+            return {
+                "job_id": self.jobs.submit(
+                    "alpha-evidence",
+                    lambda p, c: self.sim.evidence_check(
+                        ids, thresh, inc_pnl, progress=p, should_cancel=c,
+                        concurrency=concurrency, corr_concurrency=corr_concurrency,
+                        corr_timeout=corr_timeout, fail_fast=fail_fast,
+                    ),
+                )
+            }
 
         @r.post("/analytics/prodcorr")
         async def analytics_prodcorr(request: Request):
