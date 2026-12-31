@@ -1,5 +1,6 @@
 import json
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from threading import Barrier, Event
 from unittest.mock import Mock, call
 
 import httpx
@@ -150,21 +151,37 @@ def test_endpoint_precedence_absolute_limit_and_empty_checks(sim):
     assert result["theme_multiplier"] is None
 
 
-def test_evidence_continues_after_prod_corr_timeout(sim):
+def test_evidence_continues_after_prod_corr_timeout(sim, settings):
     with sim.db.connect() as conn:
         conn.execute("UPDATE sim_results SET prod_corr = 0.6 WHERE alpha_id = 'A'")
         conn.execute(
             "INSERT INTO sim_results(alpha_id, expression, alpha_owner) VALUES ('B', 'rank(open)', 'U')"
         )
-    sim.brain.get_self_corr.side_effect = [{"alpha_max_self_corr": 0.45}, {"alpha_max_self_corr": 0.35}]
-    sim.brain.get_prod_corr.side_effect = [TimeoutError("polling limit"), {"alpha_max_prod_corr": 0.55}]
+    queued = Event()
+
+    def respond(request):
+        if "/A/" in request.url.path and not queued.is_set():
+            queued.set()
+            return httpx.Response(200, headers={"Retry-After": "1.0"})
+        return httpx.Response(200, json={"alpha_max_prod_corr": 0.55})
+
+    brain = BrainClient(settings, transport=httpx.MockTransport(respond))
+    sim.brain.get_self_corr.side_effect = lambda aid, **_: {
+        "alpha_max_self_corr": 0.45 if aid == "A" else 0.35
+    }
+    sim.brain.get_prod_corr.side_effect = brain.get_prod_corr
     progress = Mock()
     should_cancel = Mock(return_value=False)
 
-    first, second = sim.evidence_check(["A", "B"], progress=progress, should_cancel=should_cancel)["results"]
+    try:
+        first, second = sim.evidence_check(
+            ["A", "B"], progress=progress, should_cancel=should_cancel, corr_timeout=0.1
+        )["results"]
+    finally:
+        brain.close()
 
     assert first["alpha_id"] == "A"
-    assert first["error"] == "prod_corr: TimeoutError: polling limit"
+    assert first["error"] == "prod_corr: TimeoutError: BRAIN request timed out after 0.1s"
     assert (first["self_corr"], first["prod_corr"]) == (0.45, None)
     assert first["submission_tests"] == [THEME_CHECK, PYRAMID_CHECK]
     assert second["alpha_id"] == "B"
@@ -172,9 +189,13 @@ def test_evidence_continues_after_prod_corr_timeout(sim):
     assert (second["self_corr"], second["prod_corr"]) == (0.35, 0.55)
     assert second["all_checks_pass"] is True
     for fetch in (sim.brain.get_self_corr, sim.brain.get_prod_corr, sim.brain.get_submission_checks):
-        assert fetch.call_args_list == [call("A", should_cancel=should_cancel), call("B", should_cancel=should_cancel)]
+        cancel = fetch.call_args.kwargs["should_cancel"]
+        fetch_calls = [call(aid, should_cancel=cancel, max_wait=0.1) for aid in ("A", "B")]
+        fetch.assert_has_calls(fetch_calls, any_order=True)
+        assert fetch.call_count == 2
+    should_cancel.assert_called()
     assert [(c.kwargs["done"], c.kwargs["total"]) for c in progress.call_args_list] == [
-        (0, 2), (1, 2), (1, 2), (2, 2),
+        (0, 2), (1, 2), (2, 2),
     ]
     with sim.db.connect() as conn:
         rows = conn.execute(
@@ -182,6 +203,51 @@ def test_evidence_continues_after_prod_corr_timeout(sim):
         ).fetchall()
     assert [tuple(row)[:3] for row in rows] == [("A", 0.45, 0.6), ("B", 0.35, 0.55)]
     assert [json.loads(row[3])["submission_tests"] for row in rows] == [[THEME_CHECK, PYRAMID_CHECK]] * 2
+
+
+def test_evidence_runs_alphas_and_pnl_in_parallel_and_returns_input_order(sim):
+    with sim.db.connect() as conn:
+        conn.execute(
+            "INSERT INTO sim_results(alpha_id, expression, alpha_owner) VALUES ('B', 'rank(open)', 'U')"
+        )
+    started = Barrier(8)
+    release_a = Event()
+    progress_calls = []
+    pnl = {"points": [{"date": "2025-01-01", "pnl": 5}]}
+
+    def fetch(value, *, wait_for_b=False):
+        def run(aid, **kwargs):
+            started.wait(timeout=3)
+            if wait_for_b and aid == "A":
+                assert release_a.wait(3)
+            return value
+
+        return run
+
+    def progress(done, total, message):
+        progress_calls.append((done, total, message))
+        if done == 1:
+            assert message.endswith("· B")
+            release_a.set()
+
+    sim.brain.get_self_corr.side_effect = fetch({"alpha_max_self_corr": 0.45})
+    sim.brain.get_prod_corr.side_effect = fetch({"alpha_max_prod_corr": 0.55}, wait_for_b=True)
+    sim.brain.get_submission_checks.side_effect = fetch({"checks": [THEME_CHECK]})
+    sim.brain.get_alpha_pnl.side_effect = fetch(pnl)
+    sim.brain.get_alpha_yearly.return_value = {}
+
+    result = sim.evidence_check(["A", "B"], 0.7, True, progress, None, concurrency=2)
+
+    assert [item["alpha_id"] for item in result["results"]] == ["A", "B"]
+    assert all("error" not in item for item in result["results"])
+    assert [(done, total) for done, total, _ in progress_calls] == [(0, 2), (1, 2), (2, 2)]
+    with sim.db.connect() as conn:
+        rows = conn.execute("SELECT evidence_json FROM sim_results").fetchall()
+    for (raw,) in rows:
+        evidence = json.loads(raw)
+        assert evidence["pnl_cache"]["pnl"] == pnl
+        assert evidence["production"]["focus"] == 0.55
+        assert evidence["submission_tests"] == [THEME_CHECK]
 
 
 def test_evidence_keeps_saved_checks_when_fetches_fail(sim):
@@ -210,12 +276,59 @@ def test_evidence_keeps_saved_checks_when_fetches_fail(sim):
 
 
 @pytest.mark.parametrize("error", [SessionExpired, CancelledError])
-def test_evidence_propagates_fatal_fetch_errors(sim, error):
-    sim.brain.get_self_corr.side_effect = error
+def test_evidence_propagates_fatal_fetch_errors_without_waiting_for_slow_alpha(sim, error):
+    slow_started = Event()
+    release_slow = Event()
+    slow_cancelled = Event()
+    stop = Event()
 
-    with pytest.raises(error):
-        sim.evidence_check(["A", "B"])
+    def self_corr(aid, *, should_cancel, **kwargs):
+        if aid == "A":
+            assert slow_started.wait(3)
+            if error is CancelledError:
+                stop.set()
+                assert should_cancel()
+            raise error("fatal fetch")
+        return {"alpha_max_self_corr": 0.45}
 
-    sim.brain.get_self_corr.assert_called_once_with("A", should_cancel=None)
-    sim.brain.get_prod_corr.assert_not_called()
-    sim.brain.get_submission_checks.assert_not_called()
+    def prod_corr(aid, *, should_cancel, **kwargs):
+        if aid == "B":
+            slow_started.set()
+            assert release_slow.wait(5)
+            if should_cancel():
+                slow_cancelled.set()
+                raise CancelledError()
+        return {"alpha_max_prod_corr": 0.55}
+
+    sim.brain.get_self_corr.side_effect = self_corr
+    sim.brain.get_prod_corr.side_effect = prod_corr
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            sim.evidence_check, ["A", "B", "C"], should_cancel=stop.is_set, concurrency=2
+        )
+        try:
+            with pytest.raises(error, match="fatal fetch"):
+                future.result(timeout=4)
+        finally:
+            release_slow.set()
+
+    assert slow_cancelled.wait(3)
+    for fetch in (sim.brain.get_self_corr, sim.brain.get_prod_corr, sim.brain.get_submission_checks):
+        assert all(args.args[0] != "C" for args in fetch.call_args_list)
+
+
+def test_evidence_should_cancel_stops_dispatching_alphas(sim):
+    stop = Event()
+
+    def progress(done, **kwargs):
+        if done == 1:
+            stop.set()
+
+    result = sim.evidence_check(
+        ["A", "B", "C"], progress=progress, should_cancel=stop.is_set, concurrency=1
+    )
+
+    assert [item["alpha_id"] for item in result["results"]] == ["A"]
+    for fetch in (sim.brain.get_self_corr, sim.brain.get_prod_corr, sim.brain.get_submission_checks):
+        fetch.assert_called_once()
+        assert fetch.call_args.args == ("A",)

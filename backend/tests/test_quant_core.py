@@ -1,6 +1,7 @@
 import pickle
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -105,6 +106,36 @@ def test_recordsets_and_options(tmp_path: Path):
         brain.get_self_corr("abc")
     with pytest.raises(PermissionError):
         brain.submit_alpha("abc")
+
+
+def test_request_caps_retry_sleep_at_max_wait(settings, monkeypatch):
+    elapsed = 0.0
+    sleeps = []
+    requests = []
+
+    def respond(request):
+        nonlocal elapsed
+        requests.append(request)
+        elapsed += 0.125
+        return httpx.Response(200, headers={"Retry-After": "1.0"})
+
+    def sleep(delay):
+        nonlocal elapsed
+        sleeps.append(delay)
+        elapsed += delay
+
+    brain = BrainClient(settings, transport=httpx.MockTransport(respond))
+    clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep)
+    monkeypatch.setattr("ace_lab.quant.brain.time", clock)
+    try:
+        with pytest.raises(TimeoutError, match="BRAIN request timed out after 0.5s"):
+            brain._request("GET", "/alphas/A/correlations/prod", max_wait=0.5)
+    finally:
+        brain.close()
+
+    assert len(requests) == 1
+    assert sleeps == [0.375]
+    assert elapsed == 0.5
 
 
 def test_session_verification(tmp_path: Path):

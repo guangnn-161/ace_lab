@@ -604,8 +604,10 @@ class BrainClient:
         *,
         client: httpx.Client | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        max_wait: float | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
+        deadline = time.monotonic() + max_wait if max_wait is not None else None
         client = client or self._client
         url = urljoin(_API, path)
         if not url.startswith(_API + "/"):
@@ -615,6 +617,8 @@ class BrainClient:
                 raise CancelledError()
             if client is not self._client:
                 raise SessionExpired("Session changed")
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             response = client.request(method, url, **kwargs)
             if client is not self._client:
                 raise SessionExpired("Session changed")
@@ -636,32 +640,58 @@ class BrainClient:
                 response.raise_for_status()
                 if not delay or method == "POST":
                     return response
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                delay = min(delay, remaining)
             _sleep(delay, should_cancel)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"BRAIN request timed out after {max_wait:.1f}s")
         raise TimeoutError("BRAIN polling limit exceeded")
 
     def _alpha(
-        self, alpha_id: str, suffix: str, *, should_cancel: Callable[[], bool] | None = None
+        self,
+        alpha_id: str,
+        suffix: str,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
+        max_wait: float | None = None,
     ) -> Row:
         return self._request(
-            "GET", f"/alphas/{quote(alpha_id, safe='')}/{suffix}", should_cancel=should_cancel
+            "GET", f"/alphas/{quote(alpha_id, safe='')}/{suffix}",
+            should_cancel=should_cancel, max_wait=max_wait,
         ).json()
 
-    def get_alpha_pnl(self, alpha_id: str) -> Row:
-        return _pnl(self._alpha(alpha_id, "recordsets/pnl"))
+    def get_alpha_pnl(self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None) -> Row:
+        return _pnl(self._alpha(alpha_id, "recordsets/pnl", should_cancel=should_cancel))
 
-    def get_alpha_yearly(self, alpha_id: str) -> Row:
-        return self._alpha(alpha_id, "recordsets/yearly-stats")
-
-    def get_self_corr(self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None) -> Row:
-        return self._alpha(alpha_id, "correlations/self", should_cancel=should_cancel)
-
-    def get_prod_corr(self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None) -> Row:
-        return self._alpha(alpha_id, "correlations/prod", should_cancel=should_cancel)
-
-    def get_submission_checks(
+    def get_alpha_yearly(
         self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None
     ) -> Row:
-        return self._alpha(alpha_id, "check", should_cancel=should_cancel)
+        return self._alpha(alpha_id, "recordsets/yearly-stats", should_cancel=should_cancel)
+
+    def get_self_corr(
+        self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None,
+        max_wait: float | None = None,
+    ) -> Row:
+        return self._alpha(
+            alpha_id, "correlations/self", should_cancel=should_cancel, max_wait=max_wait
+        )
+
+    def get_prod_corr(
+        self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None,
+        max_wait: float | None = None,
+    ) -> Row:
+        return self._alpha(
+            alpha_id, "correlations/prod", should_cancel=should_cancel, max_wait=max_wait
+        )
+
+    def get_submission_checks(
+        self, alpha_id: str, *, should_cancel: Callable[[], bool] | None = None,
+        max_wait: float | None = None,
+    ) -> Row:
+        return self._alpha(alpha_id, "check", should_cancel=should_cancel, max_wait=max_wait)
 
     def submit_alpha(self, alpha_id: str) -> Row:
         with self._lock:

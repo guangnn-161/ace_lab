@@ -5,8 +5,17 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 import time
-from concurrent.futures import CancelledError
+from collections.abc import Callable
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    CancelledError,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -505,7 +514,13 @@ class SimulationService:
                 "skipped_duplicates": len(cached)}
 
     def alpha_pnl(
-        self, alpha_id: str, refresh: bool = False, owner: str | None = None
+        self,
+        alpha_id: str,
+        refresh: bool = False,
+        owner: str | None = None,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
+        _write_lock: threading.Lock | None = None,
     ) -> dict[str, Any]:
         acct = owner if owner is not None else self._owner()
         cond = "alpha_id = ? AND alpha_owner = ?" if acct else "alpha_id = ?"
@@ -522,8 +537,8 @@ class SimulationService:
                 pts = (cached.get("pnl") or {}).get("points") or []
                 return {**cached, "source": "local", "dates_valid": bool(_pnl_dates(pts))}
 
-        pnl = self.brain.get_alpha_pnl(alpha_id)
-        yearly_raw = self.brain.get_alpha_yearly(alpha_id)
+        pnl = self.brain.get_alpha_pnl(alpha_id, should_cancel=should_cancel)
+        yearly_raw = self.brain.get_alpha_yearly(alpha_id, should_cancel=should_cancel)
         yearly: list[dict[str, Any]] = []
         records = yearly_raw.get("records") if isinstance(yearly_raw, dict) else None
         props = (yearly_raw.get("schema") or {}).get("properties") if isinstance(yearly_raw, dict) else None
@@ -535,7 +550,9 @@ class SimulationService:
         payload = {"pnl": pnl, "yearly": yearly}
         fresh_pts = pnl.get("points") or []
         if row:
-            with self.db.connect() as conn:
+            with (_write_lock or nullcontext()), self.db.connect() as conn:
+                if should_cancel and should_cancel():
+                    raise CancelledError()
                 cur = conn.execute("SELECT evidence_json FROM sim_results WHERE id = ?", (row[0],)).fetchone()
                 if cur:
                     ev = json.loads(cur[0] or "{}")
@@ -559,28 +576,57 @@ class SimulationService:
         include_pnl: bool = False,
         progress=None,
         should_cancel=None,
+        *,
+        concurrency: int = 4,
+        corr_timeout: float = 120.0,
     ) -> dict[str, Any]:
         ids = list(dict.fromkeys(str(a).strip() for a in alpha_ids if str(a).strip()))
         owner = self._owner()
-        out = []
-        for idx, aid in enumerate(ids):
-            if should_cancel and should_cancel():
-                break
-            if progress:
-                progress(done=idx, total=len(ids), message=f"evidence {idx + 1}/{len(ids)} · {aid}")
-            errors = []
+        write_lock = threading.Lock()
+        progress_lock = threading.Lock()
+        stop = threading.Event()
+        fetches = {
+            "self_corr": self.brain.get_self_corr,
+            "prod_corr": self.brain.get_prod_corr,
+            "submission_checks": self.brain.get_submission_checks,
+        }
+
+        def cancelled() -> bool:
+            return stop.is_set() or (should_cancel is not None and should_cancel())
+
+        def check_alpha(aid: str) -> dict[str, Any] | None:
+            if cancelled():
+                return None
+            errors = {}
             fetched = {}
-            for step, fetch in (
-                ("self_corr", self.brain.get_self_corr),
-                ("prod_corr", self.brain.get_prod_corr),
-                ("submission_checks", self.brain.get_submission_checks),
-            ):
-                try:
-                    fetched[step] = fetch(aid, should_cancel=should_cancel)
-                except (SessionExpired, CancelledError):
-                    raise
-                except Exception as exc:  # noqa: BLE001 - isolate endpoint failures
-                    errors.append(f"{step}: {type(exc).__name__}: {exc}")
+            pool = ThreadPoolExecutor(max_workers=len(fetches) + bool(include_pnl))
+            try:
+                futures = {
+                    pool.submit(fetch, aid, should_cancel=cancelled, max_wait=corr_timeout): step
+                    for step, fetch in fetches.items()
+                }
+                if include_pnl:
+                    futures[pool.submit(
+                        self.alpha_pnl, aid, refresh=True, owner=owner,
+                        should_cancel=cancelled, _write_lock=write_lock,
+                    )] = "pnl"
+                for future in as_completed(futures):
+                    step = futures[future]
+                    try:
+                        value = future.result()
+                        if step != "pnl":
+                            fetched[step] = value
+                    except (SessionExpired, CancelledError):
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - isolate endpoint failures
+                        if step == "pnl":
+                            logging.getLogger(__name__).debug("PnL refresh failed for %s: %s", aid, exc)
+                        else:
+                            errors[step] = f"{step}: {type(exc).__name__}: {exc}"
+            finally:
+                # In-flight polls observe the stop event after a fatal error reaches the caller.
+                pool.shutdown(wait=False, cancel_futures=True)
+
             self_d = _corr_focus(fetched.get("self_corr", {}), "alpha_min_self_corr", "alpha_max_self_corr")
             prod_d = _corr_focus(fetched.get("prod_corr", {}), "alpha_min_prod_corr", "alpha_max_prod_corr")
             checks_raw = fetched.get("submission_checks", {})
@@ -594,7 +640,9 @@ class SimulationService:
             self_val = self_d["focus"] if self_d["focus"] is not None else cs["check_self_corr"]
             prod_val = prod_d["focus"] if prod_d["focus"] is not None else cs["check_prod_corr"]
             telemetry = _check_telemetry(checks, cs, self_val, prod_val, threshold)
-            with self.db.connect() as conn:
+            with write_lock, self.db.connect() as conn:
+                if cancelled():
+                    raise CancelledError()
                 cond = "alpha_id = ? AND alpha_owner = ?" if owner else "alpha_id = ?"
                 args: tuple[Any, ...] = (aid, owner) if owner else (aid,)
                 row = conn.execute(
@@ -630,13 +678,6 @@ class SimulationService:
                             row[0],
                         ),
                     )
-            if include_pnl:
-                try:
-                    self.alpha_pnl(aid, refresh=True, owner=owner)
-                except (SessionExpired, CancelledError):
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    logging.getLogger(__name__).debug("PnL refresh failed for %s: %s", aid, exc)
             result = {
                 "alpha_id": aid,
                 "self": self_d,
@@ -647,10 +688,46 @@ class SimulationService:
                 **telemetry,
             }
             if errors:
-                result["error"] = "; ".join(errors)
-            out.append(result)
-            if progress:
-                progress(done=idx + 1, total=len(ids), message=f"evidence {idx + 1}/{len(ids)} · {aid}")
+                result["error"] = "; ".join(errors[step] for step in fetches if step in errors)
+            return result
+
+        workers = max(1, min(concurrency, len(ids)))
+        pool = ThreadPoolExecutor(max_workers=workers)
+        remaining = iter(ids)
+        pending = {}
+        completed = {}
+        done = 0
+        try:
+            if progress and ids and not cancelled():
+                progress(done=done, total=len(ids), message=f"evidence 1/{len(ids)} · {ids[0]}")
+            while True:
+                while len(pending) < workers and not cancelled():
+                    aid = next(remaining, None)
+                    if aid is None:
+                        break
+                    pending[pool.submit(check_alpha, aid)] = aid
+                if not pending:
+                    break
+                finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    aid = pending.pop(future)
+                    try:
+                        result = future.result()
+                    except (SessionExpired, CancelledError):
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - isolate alpha failures
+                        result = {"alpha_id": aid, "error": f"evidence: {type(exc).__name__}: {exc}"}
+                    if result is not None:
+                        completed[aid] = result
+                        with progress_lock:
+                            done += 1
+                            if progress:
+                                progress(done=done, total=len(ids), message=f"evidence {done}/{len(ids)} · {aid}")
+        finally:
+            stop.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        out = [completed[aid] for aid in ids if aid in completed]
         return {"results": out, "count": len(out), "threshold": threshold}
 
     def prod_corr_check(self, alpha_ids: list[str], threshold: float = 0.7, progress=None) -> dict[str, Any]:
