@@ -16,9 +16,17 @@ from ..bridge import webview
 from ..bridge.katyusha import PROPOSAL_ACTIONS, BridgeError
 from ..config import Settings
 from ..db.repository import Row, new_id
+from ..governance.auto_approve import submission_scope
 from ..governance.gates import FORBIDDEN, GATES, contains_key
 from ..redaction import redact_obj
 
+WEBVIEW_GUIDANCE = (
+    "Use embedded WebView ONLY for BRAIN Community/forum, official "
+    "announcements/rules/documentation, current official Themes/competitions unavailable through "
+    "local APIs, or human sign-in/Persona verification. NEVER use WebView to search alphas, inspect "
+    "alpha details/metrics/PnL/checks, discover catalog fields, or run simulations — use local Alpha"
+    " DB, Studio, Master Regular, and Master Super MCP tools instead."
+)
 _TEXT = {"type": "string", "minLength": 1}
 _OBJECT = {"type": "object"}
 _LIST = {"type": "array", "items": _OBJECT}
@@ -183,18 +191,18 @@ _CATALOG = {
         hypothesis=_HYPOTHESIS,
         replace={"type": "boolean"},
     ),
-    "webview_list": _tool("List embedded tabs and current desktop Agent Control mode."),
+    "webview_list": _tool("List embedded tabs and current desktop Agent Control mode. " + WEBVIEW_GUIDANCE),
     "webview_inspect": _tool(
-        "Inspect visible text and elements.",
+        "Inspect visible text and elements. " + WEBVIEW_GUIDANCE,
         "tab_id? max_text_chars?",
         max_text_chars={"type": "integer"},
     ),
-    "webview_screenshot": _tool("Capture the embedded tab.", "tab_id?"),
+    "webview_screenshot": _tool("Capture the embedded tab. " + WEBVIEW_GUIDANCE, "tab_id?"),
     "webview_open": _tool(
-        "Open a URL in the desktop.", "url activate?", kind="execute", activate={"type": "boolean"}
+        "Open a URL in the desktop. " + WEBVIEW_GUIDANCE, "url activate?", kind="execute", activate={"type": "boolean"}
     ),
     "webview_act": _tool(
-        "Interact with a tab when desktop Agent Control permits it.",
+        "Interact with a tab when desktop Agent Control permits it. " + WEBVIEW_GUIDANCE,
         "action tab_id? ref? selector? value? key? delta_y? timeout_ms?",
         kind="execute",
         action={"enum": list(webview.ACTIONS)},
@@ -279,7 +287,7 @@ _CATALOG = {
         "region?", kind="bridge",
     ),
     "hub_propose_stage": _tool(
-        "Queue classification and staging for human approval. Live classification is the default.",
+        "Propose governed classification and staging. Live classification is the default.",
         "alpha_id track region title idempotency_key idea_rationale? priority_order? live_classify?",
         kind="propose",
         alpha_id=_ID,
@@ -288,14 +296,14 @@ _CATALOG = {
         live_classify={"type": "boolean"},
     ),
     "hub_propose_review": _tool(
-        "Queue a batch preview for human approval using staged alpha IDs in one region.",
+        "Propose a preview for staged IDs in one region. daily_cap can only lower the operator cap.",
         "region selected_alpha_ids title idempotency_key daily_cap?",
         kind="propose",
         selected_alpha_ids={**_STR_LIST, "minItems": 1},
         daily_cap=_REV,
     ),
     "hub_propose_dispatch": _tool(
-        "Queue a sealed batch for final human review in Approvals. Never dispatches directly.",
+        "Propose sealed Hub dispatch. Human approval by default. Bot Auto-Submit requires fresh official PASS checks and daily quota.",
         "batch_id batch_hash pool_hash alpha_ids track title idempotency_key rationale?",
         kind="propose",
         batch_id=_ID,
@@ -770,6 +778,8 @@ def _invoke(state, thread: Row, tool: str, args: Row) -> Row:
             "studio_results": state.studio.list_results,
             "studio_triage": state.studio.triage,
         }[tool](**args)
+    # WEBVIEW_GUIDANCE limits routing to Community, official notices/docs, unavailable
+    # Themes/competitions and human auth. Route alpha, catalog and simulation work locally.
     if tool.startswith("webview_"):
         op = tool.removeprefix("webview_")
         if state.webview.available:
@@ -981,7 +991,8 @@ def dispatch_tool(
         ):
             result = _error("secret_forbidden")
         else:
-            result = redact_obj(_invoke(state, thread, tool, safe_args), token)
+            with submission_scope(state.auto_approve, pid):
+                result = redact_obj(_invoke(state, thread, tool, safe_args), token)
     except BridgeError as exc:
         result = _error(exc.code)
     except PermissionError:

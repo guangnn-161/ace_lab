@@ -36,7 +36,8 @@ function fmtNum(val?: number | null, digits = 2) {
   return Number(val).toFixed(digits);
 }
 
-function RunProgressBar({ used, cap }: { used: number; cap: number }) {
+function RunProgressBar({ used, cap }: { used: number; cap: number | null }) {
+  if (cap === null) return <small>{used} / Unlimited</small>;
   const pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
   return <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 110 }}>
     <div style={{ flex: 1, height: 6, borderRadius: 4, background: "rgba(128,128,128,0.22)", overflow: "hidden" }}>
@@ -163,7 +164,7 @@ export function CommandCenterView({ ctx, update, go, ask, projectId, title, brid
       <div className="panel stack" style={{ gap: 4 }}>
         <small>Master Regular Fleet</small>
         <strong style={{ fontSize: 22 }}>{metric(mr?.active_runs ?? 0)} active <small style={{ fontSize: 13, fontWeight: 500 }}>/ {metric(mr?.total_runs ?? 0)}</small></strong>
-        <small>Send budget {metric(mr?.send_used ?? 0)} / {metric(mr?.send_cap ?? 0)}</small>
+        <small>Send budget {metric(mr?.send_used ?? 0)} / {mr?.send_cap === null ? "Unlimited" : metric(mr?.send_cap ?? 0)}</small>
       </div>
       <div className="panel stack" style={{ gap: 4 }}>
         <small>Master SuperAlphas Fleet</small>
@@ -216,7 +217,7 @@ export function CommandCenterView({ ctx, update, go, ask, projectId, title, brid
               <td><Badge value={r.state} /></td>
               <td>{r.strategy_id}</td>
               <td><RunProgressBar used={r.send_used} cap={r.send_cap} /></td>
-              <td><small>{r.preview_used ?? 0}/{r.preview_cap ?? 0}</small></td>
+              <td><small>{r.preview_used ?? 0}/{r.preview_cap === null ? "Unlimited" : r.preview_cap ?? 0}</small></td>
             </tr>)}</tbody></table></div>}
       </section>
     </section>
@@ -293,7 +294,7 @@ export function CommandCenterView({ ctx, update, go, ask, projectId, title, brid
             model: t.model_id || t.agent_id,
             tok: `${t.input_tokens + t.output_tokens}`,
           }))}
-          columns={{ title: "Thread", model: "Model", persona_id: "Persona", status: "Status", tok: "Tokens" }}
+          columns={{ title: "Thread", model: "Model", status: "Status", tok: "Tokens" }}
           empty="No agent threads in this project yet." />
         <Card title="Active Engine Jobs" resource={jobs}>
           <Table data={(activeJobs ?? []).map(job => {

@@ -19,7 +19,7 @@ const browser: AceDesktopAPI = {
   webview: {
     open: unavailable, navigate: unavailable, goBack: noop, goForward: noop, reload: noop, stop: noop,
     setZoom: unavailable, findInPage: unavailable, stopFindInPage: noop, toggleDevTools: noop,
-    bounds: noop, show: noop, hide: noop, hideAll: noop, close: noop, list: async () => [],
+    bounds: noop, present: noop, show: noop, hide: noop, hideAll: noop, close: noop, list: async () => [],
     getAgentControl: async () => ({ mode: "locked", last_action: null }),
     setAgentControl: unavailable, onEvent: () => () => {},
   },

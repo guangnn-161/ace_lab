@@ -397,3 +397,44 @@ def test_fatal_failure(engine, status):
     assert ms.get_run(rid)["send_used"] == 0 and rid not in ms._active_jobs
     assert ms.list_rounds(rid)["items"][0]["state"] == "FAILED"
     assert ms.list_pairs(rid)["items"][0]["state"] == "STAGED"
+
+
+def test_unlimited_resume_after_session_expiry(engine):
+    quant, ms, fake = engine
+    rid = _stage(ms, ["own"], send_cap=None, project_ref="project")
+    assert ms.get_run(rid)["send_cap"] is None
+    with quant.db.connect() as db:
+        db.execute("UPDATE ms_runs SET send_used=send_cap WHERE id=?", (rid,))
+    used = ms.get_run(rid)["send_used"]
+    fake.on_post = lambda _: httpx.Response(401)
+    job = _wait(quant, ms.control("resume", rid, {}), "FAILED")
+    assert job["error"] == "SessionExpired" and ms.get_run(rid)["state"] == "WAITING_AUTH"
+    assert json.loads(job["checkpoint_json"])["meta"]["run_id"] == rid
+    fake.on_post = None
+    result = json.loads(_wait(quant, ms.control("resume", rid, {}))["result_json"])
+    assert result["send_used"] == used + 1 and result["send_cap"] is None
+    assert result["project_ref"] == "project"
+
+
+def test_strict_super_caps_and_unlimited_snapshot(engine):
+    quant, ms, fake = engine
+    for key in ("send_cap", "preview_cap"):
+        for bad in (-1, True, False, 1.5, "5"):
+            with pytest.raises(ValueError, match=key):
+                ms.create_run("bad", {key: bad})
+    rid = _stage(ms, [f"s{i}" for i in range(21)], send_cap=None)
+    job = _wait(quant, ms.control("start", rid, {}))
+    assert json.loads(job["result_json"])["count"] == len(fake.posts) == 21
+
+
+@pytest.mark.parametrize("cap", [0, 1, 6001, None])
+def test_super_preview_budget(engine, cap):
+    _, ms, fake = engine
+    rid = _stage(ms, ["own", "other"], preview_cap=cap, policy={"unlimited_previews": True})
+    assert ms.get_run(rid)["preview_cap"] == cap
+    for n in range(1, 12):
+        receipt = ms.control("preview_selections", rid, {})
+        expected = n * 2 if cap is None else min(n * 2, cap)
+        assert receipt["preview_used"] == ms.get_run(rid)["preview_used"] == expected
+        assert receipt["preview_cap"] == cap
+    assert not fake.posts and ms.get_run(rid)["send_used"] == 0

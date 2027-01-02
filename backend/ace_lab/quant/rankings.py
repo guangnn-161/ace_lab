@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from collections import defaultdict
 from datetime import datetime
 from typing import Any
 
+from ..governance.auto_approve import zero_auto_submit
 from . import fastexpr
+from .alpha_store import DEFAULT_TTL, PASSED_GATE_SQL, AlphaStore
 from .catalog import CatalogService
 from .db import QuantDB
 
@@ -167,15 +170,18 @@ class RankingsService:
             "SELECT id, alpha_id, expression, region, delay, universe, neutralization, "
             "sharpe, fitness, turnover, returns, margin, drawdown, self_corr, prod_corr, "
             "powerpool_corr, tests_failed, passed_gate, n_ops, tagged, test_period, "
-            f"alpha_owner, alpha_source, created_at{extra} FROM sim_results WHERE "
+            "alpha_owner, alpha_source, created_at, "
+            "(SELECT all_checks_pass AND freshness='official' AND evidence_at>=? "
+            "FROM alpha_records a WHERE a.owner=sim_results.alpha_owner AND a.alpha_id=sim_results.alpha_id) "
+            f"AS all_checks_pass{extra} FROM sim_results WHERE "
         )
-        args: list[Any] = []
+        args: list[Any] = [time.time() - DEFAULT_TTL]
         if alpha_id:
             sql += "alpha_id = ?"
             args.append(alpha_id)
         else:
-            sql += "passed_gate = 1"
-        if owner:
+            sql += PASSED_GATE_SQL
+        if owner is not None:
             sql += " AND alpha_owner = ?"
             args.append(owner)
         if alpha_id:
@@ -272,6 +278,8 @@ class RankingsService:
     def _correlations(row: dict[str, Any], track: str) -> tuple[str, list[str], float | None]:
         conflicts = ["TESTS_FAILED"] if int(row.get("tests_failed") or 0) > 0 else []
         missing: list[str] = []
+        if not row.get("all_checks_pass"):
+            missing.append("OFFICIAL_CHECKS_REQUIRED")
         scores: list[float] = []
         keys = ["self_corr", "prod_corr"]
         if track == "POWER_POOL":
@@ -450,7 +458,7 @@ class RankingsService:
             "filtered_count": len(items),
             "items": self._top(items, dedupe_clusters, max(1, min(limit, 500))),
             "brain_calls": 0,
-            "zero_auto_submit": True,
+            "zero_auto_submit": zero_auto_submit(self.db),
         }
 
     def executive_ranked_top(self, owner: str | None = None) -> dict[str, Any]:
@@ -477,9 +485,9 @@ class RankingsService:
             summary_row = dict(
                 conn.execute(
                     f"""SELECT count(*) total, count(DISTINCT expression) expressions,
-                    sum(CASE WHEN passed_gate THEN 1 ELSE 0 END) passed,
+                    sum(CASE WHEN {PASSED_GATE_SQL} THEN 1 ELSE 0 END) passed,
                     sum(CASE WHEN lower(alpha_source)='super' THEN 1 ELSE 0 END) super_total,
-                    sum(CASE WHEN lower(alpha_source)='super' AND passed_gate THEN 1 ELSE 0 END) super_passed
+                    sum(CASE WHEN lower(alpha_source)='super' AND {PASSED_GATE_SQL} THEN 1 ELSE 0 END) super_passed
                     FROM sim_results {scope}""",
                     (owner_arg, owner_arg),
                 ).fetchone()
@@ -501,8 +509,8 @@ class RankingsService:
                 dict(r)
                 for r in conn.execute(
                     f"""SELECT region, delay, count(*) total,
-                    sum(CASE WHEN passed_gate THEN 1 ELSE 0 END) passed,
-                    avg(CASE WHEN passed_gate THEN 1.0 ELSE 0.0 END) pass_rate,
+                    sum(CASE WHEN {PASSED_GATE_SQL} THEN 1 ELSE 0 END) passed,
+                    avg(CASE WHEN {PASSED_GATE_SQL} THEN 1.0 ELSE 0.0 END) pass_rate,
                     max(sharpe) best_sharpe, max(fitness) best_fitness
                     FROM sim_results {scope} GROUP BY region, delay ORDER BY region, delay""",
                     (owner_arg, owner_arg),
@@ -513,7 +521,7 @@ class RankingsService:
                 for r in conn.execute(
                     f"""SELECT alpha_id, alpha_source, expression, region, delay, universe,
                     sharpe, fitness, turnover, created_at
-                    FROM sim_results {scope} AND passed_gate = 1
+                    FROM sim_results {scope} AND {PASSED_GATE_SQL}
                     ORDER BY fitness DESC, sharpe DESC, created_at DESC, id DESC LIMIT 10""",
                     (owner_arg, owner_arg),
                 )
@@ -522,22 +530,28 @@ class RankingsService:
             def master_stats(prefix: str) -> dict[str, Any]:
                 table = f"{prefix}_runs"
                 ms_where = "WHERE (? IS NULL OR owner = ?)"
+                unlimited = "json_extract(policy_json, '$.unlimited_round_size')"
                 agg = dict(
                     conn.execute(
                         f"""SELECT count(*) total_runs,
                         sum(CASE WHEN state IN ('RUNNING','DRAINING') THEN 1 ELSE 0 END) active_runs,
                         sum(CASE WHEN state IN ('WAITING_AUTH','RECONCILE_REQUIRED') THEN 1 ELSE 0 END) attention_runs,
-                        coalesce(sum(send_used),0) send_used, coalesce(sum(send_cap),0) send_cap
+                        coalesce(sum(send_used),0) send_used,
+                        CASE WHEN max({unlimited}) THEN NULL ELSE coalesce(sum(send_cap),0) END send_cap
                         FROM {table} {ms_where}""",
                         (owner_arg, owner_arg),
                     ).fetchone()
                 )
-                agg = {k: int(v or 0) for k, v in agg.items()}
-                extra = ", track" if prefix == "mr" else ", preview_used, preview_cap"
+                agg = {k: v if k == "send_cap" else int(v or 0) for k, v in agg.items()}
+                extra = ", track" if prefix == "mr" else (
+                    ", preview_used, CASE WHEN json_extract(policy_json, '$.unlimited_previews') "
+                    "THEN NULL ELSE preview_cap END preview_cap"
+                )
                 agg["runs"] = [
                     dict(r)
                     for r in conn.execute(
-                        f"SELECT id run_id, state, strategy_id, revision, send_used, send_cap{extra}, updated_at "
+                        f"SELECT id run_id, state, strategy_id, revision, send_used, "
+                        f"CASE WHEN {unlimited} THEN NULL ELSE send_cap END send_cap{extra}, updated_at "
                         f"FROM {table} {ms_where} ORDER BY updated_at DESC, id LIMIT 6",
                         (owner_arg, owner_arg),
                     )
@@ -627,8 +641,15 @@ class RankingsService:
         from .simulate import _check_telemetry, extract_check_summary
 
         rows = self._load_rows(owner, alpha_id=alpha_id)
+        scope = owner if owner is not None else rows[0]["alpha_owner"] if rows else ""
+        try:
+            detail = AlphaStore(self.db).dossier(scope, alpha_id)
+        except KeyError:
+            if not rows:
+                raise
+            detail = {}
         if not rows:
-            raise KeyError(alpha_id)
+            return {**detail, "pnl_cache_available": False, "pnl_points": [], "yearly": []}
         row = rows[0]
         evidence, cache, pnl, points = _cached_evidence(row.pop("evidence_json", None))
         tests_raw = evidence.get("submission_tests")
@@ -640,7 +661,7 @@ class RankingsService:
             {k: _scalar(t.get(k)) for k in ("name", "result", "limit", "value")}
             for t in checks
         ]
-        counts = dict.fromkeys(("PASS", "FAIL", "WARNING", "PENDING", "OTHER"), 0)
+        counts = dict.fromkeys(("PASS", "FAIL", "WARNING", "PENDING", "ERROR", "OTHER"), 0)
         for t in tests:
             status = str(t.get("result") or "").strip().upper()
             counts[status if status in counts else "OTHER"] += 1
@@ -658,6 +679,18 @@ class RankingsService:
             else []
         )
         diag = pnl.get("diagnostics") if isinstance(pnl.get("diagnostics"), dict) else {}
+        if not detail:
+            expr = row["expression"]
+            selection, _, combo = expr.partition(" -> ")
+            budget = fastexpr.compute_expression_budget(expr)
+            with self.db.connect() as conn:
+                datasets = {r[0] for name in budget["fields"] for r in conn.execute(
+                    "SELECT dataset_id FROM catalog_field_concepts WHERE field_id=?", (name,))}
+            detail = {"formula": expr, "selection": selection if combo else None, "combo": combo or None,
+                          "status": "UNKNOWN", "alpha_type": "SUPER" if row["is_super"] else "REGULAR",
+                          "freshness": "cached", "source": "sim_results", "fields": budget["fields"],
+                          "datasets": sorted(datasets), "lineage": [], "evidence_at": evidence.get("evidence_at"),
+                          "synced_at": None, "updated_at": row["created_at"], "all_checks_pass": False}
         return {
             **self._score(row, row["primary_track"], PRESETS[DEFAULT_PRESET]),
             "preset": DEFAULT_PRESET,
@@ -668,10 +701,12 @@ class RankingsService:
             "yearly": yearly,
             "pnl_cache_available": bool(points),
             "pnl_points_count": len(points),
+            "pnl_points": [{"date": _scalar(p.get("date")), "pnl": _finite(p.get("pnl"))} for p in points],
             "pnl_dates_valid": bool(_pnl_dates(points)),
             "pnl_diagnostics": {k: _scalar(v) for k, v in diag.items() if k != "points"},
             "brain_calls": 0,
-            "zero_auto_submit": True,
+            "zero_auto_submit": zero_auto_submit(self.db),
+            **detail,
         }
 
     def local_pnl_correlation(
@@ -795,5 +830,5 @@ class RankingsService:
             "threshold": float(threshold),
             "note": note,
             "brain_calls": 0,
-            "zero_auto_submit": True,
+            "zero_auto_submit": zero_auto_submit(self.db),
         }

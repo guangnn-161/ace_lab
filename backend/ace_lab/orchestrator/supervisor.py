@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..api.events import EventHub
 from ..config import load_toml
 from ..db.repository import Row
+from ..mcp_server.server import WEBVIEW_GUIDANCE
 from ..redaction import redact_obj, redact_text
 from ..workspace.manager import WorkspaceManager
 from .acp_client import ACPClient, PermissionHandler
@@ -28,11 +29,19 @@ _TOKENS = (
     "thought_tokens",
 )
 _MUTATING = {"edit", "execute", "propose", "split"}
-_DESKTOP_ENVIRONMENT = """[ACE Lab Desktop Environment]
+SUBMISSION_GUIDANCE = (
+    "Bot Auto-Submit OFF (default, ZERO_AUTO_SUBMIT): stage, prepare review and wait for human "
+    "approval. When ON, complete ace_lab_hub_propose_stage → ace_lab_hub_propose_review → "
+    "ace_lab_hub_propose_dispatch with sealed hashes, fresh official PASS checks only and within "
+    "daily_submit_cap. Never submit or confirm directly."
+)
+_DESKTOP_ENVIRONMENT = f"""[ACE Lab Desktop Environment]
 ace_lab_studio_* | ace_lab_webview_list / ace_lab_webview_* (no chrome-devtools)
+{WEBVIEW_GUIDANCE}
+{SUBMISSION_GUIDANCE}
 SQLite-first: ace_lab_alpha_leaderboard, ace_lab_alpha_dossier, ace_lab_local_pnl_corr. No raw .db.
 NEVER generate .xlsx unless the user explicitly asks for an Excel file.
-zero auto-submit. Load ace_lab_playbook."""
+Default is zero auto-submit. Load ace_lab_playbook."""
 
 
 def thread_title(value: str) -> str:
@@ -147,9 +156,11 @@ class AgentSupervisor:
         events: EventHub,
         permission_handler: PermissionHandler | None = None,
         skills: SkillService | None = None,
+        auto_approve=None,
     ):
         self.workspace = workspace
         self.skills = skills
+        self.auto_approve = auto_approve
         self.repo = workspace.repo
         self.routing = routing
         self.personas = personas
@@ -369,6 +380,10 @@ class AgentSupervisor:
         persona_txt = self.personas.instructions(persona)
         skills_line = self._compact_skills(thread["project_id"], persona)
         static_parts = [_DESKTOP_ENVIRONMENT, header, persona_txt, skills_line]
+        if self.auto_approve:
+            policy = self.auto_approve.submission_policy(thread["project_id"])
+            enabled = policy["bot_submit_effective_enabled"] and thread["access"] == "read_write"
+            static_parts.append(f"Bot Auto-Submit {'ON' if enabled else 'OFF'} · daily_submit_cap={policy['daily_submit_cap']}")
         static_block = "\n\n".join(filter(None, static_parts))
         ctx_hash = hashlib.sha256(static_block.encode("utf-8")).hexdigest()[:16]
 

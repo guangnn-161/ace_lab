@@ -1,6 +1,6 @@
 # Submission Readiness Review Playbook
 
-ZERO auto-submit. Only a human may submit an alpha on WorldQuant BRAIN. Read [the human submission checklist](references/submission-checklist.md) and separate missing evidence from failed checks.
+ZERO auto-submit by default. Only a human can enable Bot Auto-Submit. Read [the human submission checklist](references/submission-checklist.md) and separate missing evidence from failed checks.
 
 1. Call `ace_lab_lab_overview` and confirm the candidate's track (`REGULAR`, `POWER_POOL`, `ATOM`, or `SUPER`) and dated account scope (`region`, `delay`, `universe`, `neutralization`).
 2. Pull track evidence via `ace_lab_master_evidence({"run_id":"..."})` for Regular-family runs or `ace_lab_super_evidence({"run_id":"..."})` for SuperAlpha runs. Inspect `ace_lab_master_evaluations` / `ace_lab_super_evaluations` for exact metrics and check statuses.
@@ -10,17 +10,17 @@ ZERO auto-submit. Only a human may submit an alpha on WorldQuant BRAIN. Read [th
    - **`ATOM`**: Single dataset enforced (`same_dataset_only`). Live Atom eligibility remains `estimate-only` until verified from authoritative BRAIN rules.
    - **`SUPER`**: Valid `SELECTION` (>= 10 components) + valid `COMBO` (no `group_*`, only 13 `STAT_MEMBERS`), correlation checks, and local `source_sensitivity` concentration audit.
 4. Check staleness: any correlation or eligibility report tied to an older expression version or different scope counts as **missing**, not passed.
-5. Output one concise readiness table marking each requirement `PASS`, `FAIL`, or `MISSING` with date & run ID. If everything passes, label `"ready for human decision"`. Only a human can authorize final dispatch.
+5. Report each requirement as `PASS`, `FAIL`, or `MISSING` with date and run ID. Stop on any unresolved requirement.
 
 ## Submission co-pilot
 
-For REGULAR, POWER_POOL or ATOM, read `ace_lab_hub_overview` for the region. Queue `ace_lab_hub_propose_stage` with the idea rationale. Wait for a human to approve in **Approvals** and check the receipt before proposing a preview with `ace_lab_hub_propose_review`.
+For REGULAR, POWER_POOL or ATOM, read `ace_lab_hub_overview` and verify each receipt before continuing. Bot Auto-Submit OFF (default, ZERO_AUTO_SUBMIT): stage, prepare review and wait for human approval. When ON, complete ace_lab_hub_propose_stage → ace_lab_hub_propose_review → ace_lab_hub_propose_dispatch with sealed hashes, fresh official PASS checks only and within daily_submit_cap. Never submit or confirm directly.
 
-After preview approval, verify the sealed batch, alpha IDs, track, quota and blockers. Copy the batch ID and both hashes into `ace_lab_hub_propose_dispatch`. Stop there. In **Approvals**, only a human can click **Review & Approve Submit** and then **Confirm Final Dispatch**. If the pool changed, request a fresh preview. Never retry an ambiguous dispatch. Ask the researcher to reconcile it.
+After preview approval, verify the sealed batch, alpha IDs, track, quota and blockers. If the pool changed, request a fresh preview. Never retry an ambiguous dispatch. Ask the researcher to reconcile it.
 
 ## Passed alpha triage
 
-Call `ace_lab_alpha_leaderboard` first, separately for `POWER_POOL`, `REGULAR`, `ATOM`, and `SUPER`. Never combine tracks. The default `h_margin_turn` favors high margin and low turnover. A `CONFLICT` caps H-Score at 45 and grade at C. Review the reasons with a human. ZERO auto-submit.
+Call `ace_lab_alpha_leaderboard` first, separately for `POWER_POOL`, `REGULAR`, `ATOM`, and `SUPER`. Never combine tracks. The default `h_margin_turn` favors high margin and low turnover. A `CONFLICT` caps H-Score at 45 and grade at C. Review the reasons with a human. ZERO auto-submit by default.
 
 Check each finalist's tests, yearly stats and PnL diagnostics with `ace_lab_alpha_dossier`, then compare date-aligned cached PnL with `ace_lab_local_pnl_corr` (SQLite-first, 0 BRAIN calls). Mark missing dates as missing evidence. Local pairwise correlations cannot replace required Self or Prod checks.
 

@@ -3,6 +3,7 @@ import type { Rectangle, WebContents } from "electron";
 
 export const partition = "persist:ace-lab-web";
 type Target = { id: string };
+export type Presentation = Target & Rectangle & { generation: number };
 type Navigation = Target & { url: string };
 export type AgentControlMode = "interactive" | "read_only" | "locked";
 export type AgentControlState = {
@@ -15,6 +16,7 @@ export type WebViewTabInfo = Navigation & NavState & {
   title: string; favicon?: string; visible: boolean; loading: boolean; zoomFactor: number;
 };
 export type ViewEvent = Target & (
+  | { type: "viewport_changed" }
   | { type: "url" | "title" | "favicon" | "new_tab"; value: string }
   | { type: "focus" | "loading"; value: boolean }
   | { type: "nav_state"; value: NavState }
@@ -35,7 +37,15 @@ interface NativeView {
   setVisible(visible: boolean): void;
   detach(): void;
 }
-type Tab = WebViewTabInfo & { view: NativeView; rect: Rectangle };
+type Tab = WebViewTabInfo & { view: NativeView; measured: boolean };
+
+export function clipViewport({ x, y, width, height }: Rectangle, zoom: number, [w, h]: number[]): Rectangle {
+  if (![x, y, width, height, zoom].every(Number.isFinite) || zoom <= 0 || width <= 0 || height <= 0)
+    return { x: 0, y: 0, width: 0, height: 0 };
+  const edge = (value: number, limit: number) => Math.max(0, Math.min(limit, Math.round(value * zoom)));
+  const left = edge(x, w), top = edge(y, h);
+  return { x: left, y: top, width: edge(x + width, w) - left, height: edge(y + height, h) - top };
+}
 
 export function allowed(id: string, url: string) {
   try {
@@ -56,6 +66,7 @@ function canTravel(id: string, history: History | undefined, offset: -1 | 1) {
 
 export class WebViewManager {
   private tabs = new Map<string, Tab>();
+  private presentationGen = 0;
 
   constructor(
     private viewFactory: () => NativeView,
@@ -74,9 +85,9 @@ export class WebViewManager {
     view.setVisible(false);
     const tab: Tab = { id, url, title: "", favicon: undefined, visible: false, loading: false,
       canGoBack: false, canGoForward: false, zoomFactor: 1, view,
-      rect: { x: 0, y: 0, width: 1280, height: 720 } };
+      measured: false };
     // Background captures need a viewport before WebTabsHost first measures the tab.
-    view.setBounds(tab.rect);
+    view.setBounds({ x: 0, y: 0, width: 1280, height: 720 });
     this.tabs.set(id, tab);
     const contents = view.webContents;
     const update = (event: ViewEvent) => {
@@ -183,19 +194,33 @@ export class WebViewManager {
   emitNewTab(id: string) { this.emit({ id, type: "new_tab", value: this.get(id).url }); }
 
   bounds({ id, x, y, width, height }: Target & Rectangle) {
-    if (![x, y, width, height].every(Number.isSafeInteger) || width < 0 || height < 0)
-      throw new Error("Invalid viewport");
     const tab = this.get(id);
-    tab.rect = { x, y, width, height };
-    tab.view.setBounds(tab.rect);
+    if (![x, y, width, height].every(Number.isSafeInteger) || x < 0 || y < 0 || width <= 0 || height <= 0) {
+      tab.measured = false;
+      this.hide(tab);
+      return;
+    }
+    tab.view.setBounds({ x, y, width, height });
+    tab.measured = true;
+  }
+
+  present({ id, generation, ...rect }: Presentation) {
+    const tab = this.tabs.get(id);
+    if (!tab || !Number.isSafeInteger(generation) || generation <= this.presentationGen) return;
+    this.presentationGen = generation;
+    this.bounds({ id, ...rect });
+    if (tab.measured) this.show(tab);
+    else this.hideVisible();
+  }
+
+  private hideVisible() {
+    for (const tab of this.tabs.values()) if (tab.visible) this.hide(tab);
   }
 
   show({ id }: Target) {
     const tab = this.get(id);
-    for (const other of this.tabs.values()) {
-      if (other.visible && other !== tab) this.hide(other);
-    }
-    tab.view.setBounds(tab.rect);
+    if (!tab.measured || tab.visible) return;
+    this.hideVisible();
     tab.view.setVisible(true);
     tab.visible = true;
   }
@@ -206,18 +231,22 @@ export class WebViewManager {
     tab.visible = false;
   }
 
-  hideAll() {
-    for (const tab of this.tabs.values()) this.hide(tab);
+  hideAll(generation = this.presentationGen + 1) {
+    if (!Number.isSafeInteger(generation) || generation <= this.presentationGen) return;
+    this.presentationGen = generation;
+    this.hideVisible();
   }
 
   close({ id }: Target) {
-    const { view } = this.get(id);
+    const tab = this.get(id);
+    if (tab.visible) this.hide(tab);
+    const { view } = tab;
     this.tabs.delete(id);
     view.detach();
     view.webContents.close();
   }
 
   list(): WebViewTabInfo[] {
-    return Array.from(this.tabs.values(), ({ view, rect, ...info }) => info);
+    return Array.from(this.tabs.values(), ({ view, measured, ...info }) => info);
   }
 }

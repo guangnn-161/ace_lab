@@ -27,7 +27,7 @@ from ..dashboards.watches import WatchService, _validate
 from ..db.repository import Row
 from ..redaction import redact_obj
 from ..workspace.manager import WorkspaceManager
-from .auto_approve import AutoApproveService
+from .auto_approve import AutoApproveService, submission_scope
 
 _RECEIPT_KINDS = {"bridge_proposal", "master_proposal", "super_proposal", "submission_proposal"}
 _KINDS = {"note", "memory", "watch", "dashboard"} | _RECEIPT_KINDS
@@ -264,7 +264,7 @@ class PendingWriteService:
                     row = outcome["row"]
         return row, duplicate
 
-    def _plan(self, root: Path, row: Row) -> dict[str, str]:
+    def _plan(self, root: Path, row: Row, *, actor: str = "human") -> dict[str, str]:
         data = json.loads(row["payload_json"])
         kind = row["kind"]
         if kind == "note":
@@ -386,7 +386,7 @@ class PendingWriteService:
             if hub is None:
                 raise BridgeError("studio_offline", "Submission Hub unavailable")
             action, params = data["action"], data["params"]
-            request_id = f"human_pw_{row['id']}"
+            request_id = f"{actor}_pw_{row['id']}"
             if action == "classify_and_stage":
                 response = hub.classify_and_stage(**params)
             elif action == "create_review_preview":
@@ -402,6 +402,8 @@ class PendingWriteService:
                 "status": "dispatched",
                 "kind": kind,
                 "action": action,
+                "actor": actor,
+                "thread_id": row.get("thread_id"),
                 "request_id": request_id,
                 "response": response,
                 "pending_id": row["id"],
@@ -438,7 +440,12 @@ class PendingWriteService:
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return None
 
-    def _transition(self, pending_id: str, status: str) -> Row:
+    def _release_dispatch(self, pending_id: str) -> None:
+        with self.repo.connection(write=True) as db:
+            db.execute("UPDATE pending_writes SET result_ref=NULL WHERE id=? AND status='pending' "
+                       "AND result_ref='dispatching'", (pending_id,))
+
+    def _transition(self, pending_id: str, status: str, *, reserve: Callable | None = None) -> Row:
         # Compensate every file if a later write or the database commit fails.
         with ExitStack() as rollback:
             with self.repo.connection(write=True) as db:
@@ -448,6 +455,11 @@ class PendingWriteService:
                 undoing = status == "undone"
                 if row["status"] != ("approved" if undoing else "pending"):
                     raise ValueError("invalid_pending_status")
+                if not undoing and row["result_ref"] == "dispatching":
+                    raise ValueError("invalid_pending_status")
+                # Check policy and reserve usage before releasing the project write lock.
+                if reserve is not None and not reserve(db, row):
+                    return row
                 root = (
                     self.workspace.settings.home
                     if row["kind"] == "memory"
@@ -460,6 +472,21 @@ class PendingWriteService:
                         c["target"]: c["previous_content"] if c["existed"] else None
                         for c in changes
                     }
+                elif row["kind"] == "submission_proposal":
+                    dispatch = json.loads(row["payload_json"])["action"] == "dispatch_review_batch"
+                    actor = "human"
+                    if reserve is not None:
+                        actor = "bot_auto_submit" if dispatch else "auto_approve"
+                    if dispatch:
+                        # Claim across processes, but let operators change policy during BRAIN I/O.
+                        db.execute("UPDATE pending_writes SET result_ref='dispatching' WHERE id=?", (pending_id,))
+                        db.commit()
+                        rollback.callback(self._release_dispatch, pending_id)
+                    with submission_scope(self.auto_approve, row["project_id"], actor=actor, row=row):
+                        files = self._plan(root, row, actor=actor)
+                    if dispatch:
+                        db.execute("BEGIN IMMEDIATE")
+                    changes = []
                 else:
                     files = self._plan(root, row)
                     changes = []
@@ -501,13 +528,13 @@ class PendingWriteService:
             self._notify_resolved(resolved, self.receipt(resolved))
         return resolved
 
-    def approve(self, pending_id: str) -> Row:
-        return self._transition(pending_id, "approved")
+    def approve(self, pending_id: str, *, reserve: Callable | None = None) -> Row:
+        return self._transition(pending_id, "approved", reserve=reserve)
 
     def reject(self, pending_id: str) -> Row:
         with self.repo.connection(write=True) as db:
             pending = self.repo.get("pending_writes", pending_id)
-            if pending and pending["status"] != "pending":
+            if pending and (pending["status"] != "pending" or pending["result_ref"] == "dispatching"):
                 raise ValueError("invalid_pending_status")
             row = self.repo.resolve_pending_write(pending_id, "rejected", connection=db)
         self._publish("pending.resolved", row)

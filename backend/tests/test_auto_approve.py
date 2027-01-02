@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 from ace_lab.api.events import EventHub
 from ace_lab.bridge.katyusha import BridgeError
+from ace_lab.config import Settings
 from ace_lab.governance import auto_approve
 from ace_lab.governance.auto_approve import AutoApproveService, classify
 from ace_lab.mcp_server.server import dispatch_tool, list_tool_descriptors
@@ -57,14 +58,17 @@ def test_policy_defaults_validation_and_events(lab, client, monkeypatch):
     policy = default["policy"]
     assert not policy["enabled"] and not policy["kill_switch"]
     assert policy["preset"] == "full_research" and all(policy["rules"].values())
-    assert policy["max_sims_per_approval"] == 30 and policy["max_daily_auto_sims"] == 120
+    assert policy["max_sims_per_approval"] is None and policy["max_daily_auto_sims"] is None
     assert propose(lab, "manual")["status"] == "pending"
     assert not client.get(url).json()["recent_log"]
     for patch in (
         {"enabled": 1},
         {"rules": {"submit": True}},
         {"rules": {"paid_simulations": "yes"}},
-        {"max_sims_per_approval": 501},
+        {"max_sims_per_approval": -1},
+        {"max_sims_per_approval": True},
+        {"max_daily_auto_sims": 1.5},
+        {"max_daily_auto_sims": "1"},
         {"max_daily_auto_sims": -1},
         {"preset": "unsafe"},
     ):
@@ -88,12 +92,12 @@ def test_policy_defaults_validation_and_events(lab, client, monkeypatch):
         },
         project_id=pid,
     )
-    clamped = state.auto_approve.update_policy(
-        pid,
-        max_daily_auto_sims=6000,
-        max_sims_per_approval=-1,
-    )["policy"]
-    assert clamped["max_daily_auto_sims"] == 5000 and clamped["max_sims_per_approval"] == 0
+    with pytest.raises(ValueError):
+        state.auto_approve.update_policy(pid, max_sims_per_approval=-1)
+    caps = {"max_sims_per_approval": 601, "max_daily_auto_sims": 6000}
+    assert caps.items() <= client.patch(url, json=caps).json()["policy"].items()
+    reset = client.patch(url, json={"max_daily_auto_sims": None}).json()["policy"]
+    assert reset["max_daily_auto_sims"] is None and reset["max_sims_per_approval"] == 601
     assert client.get(url.replace(pid, "missing")).status_code == 404
 
 
@@ -195,6 +199,7 @@ def test_real_quant_estimates_and_caps(lab):
     rid = regular.create_run("new", {"send_cap": 9})["id"]
     quote = regular.quote(rid, {"expected_revision": 1, "selection": {"candidate_ids": ["a", "b"]}})
     sid = state.quant.master_super.create_run("super", {"send_cap": 8, "preview_cap": 5})["id"]
+    state.quant.master_super.stage(sid, {"selections": ["a", "b", "c", "d", "e"]})
     with state.quant.db.connect() as db:
         db.execute("UPDATE mr_runs SET send_used=3 WHERE id=?", (rid,))
         db.execute("UPDATE ms_runs SET send_used=2, preview_used=1 WHERE id=?", (sid,))
@@ -378,3 +383,167 @@ def test_audit_rollover_and_stdio_relay(lab, monkeypatch):
     assert state.auto_approve.get_state(pid)["usage_today"]["auto_sims_used"] == 0
     assert propose(lab, "day2", "master_proposal", start)["status"] == "approved"
     assert state.repo.kv_get(f"auto_approve.usage.{pid}.2026-01-01")["auto_sims_used"] == 1
+
+
+def test_unlimited_usage_and_mandatory_gates(lab):
+    state, pid, _ = lab
+    service = state.auto_approve
+    service.update_policy(pid, enabled=True)
+    ms = state.quant.master_super
+    rid = ms.create_run("large", {"send_cap": None, "project_ref": pid})["id"]
+    staged = ms.stage(rid, {"selections": [f"s{i}" for i in range(61)],
+                            "combos": [f"c{i}" for i in range(100)]})
+    start = {"action": "resume", "params": {"run_id": rid, "expected_revision": staged["revision"]}}
+    assert propose(lab, "large", "super_proposal", start)["status"] == "approved"
+    for i in range(51):
+        assert propose(lab, f"routine-{i}")["status"] == "approved"
+    usage = service.get_state(pid)["usage_today"]
+    assert usage["auto_sims_used"] == len(staged["pair_ids"]) == 6100
+    assert usage["auto_approved_count"] == 52
+    for reason, actions in (
+        ("zero_auto_submit", ["submit", "dispatch_review_batch", "confirm_submit"]),
+        ("security_requires_human", ["rotate_credentials", "auth", "security", "permissions", "signout", "forget"]),
+        ("scope_change_requires_human", ["change_scope", "expand_scope"]),
+        ("external_bridge_requires_human", ["external_cost"]),
+        ("destructive_requires_human", ["delete", "clear", "prune", "drop", "reset", "destroy", "wipe"]),
+    ):
+        for action in actions:
+            row = propose(lab, action, payload={**NOTE, "action": action})
+            assert row["status"] == "pending" and service.evaluate(pid, row)["reason"] == reason
+    service.update_policy(pid, max_daily_auto_sims=0)
+    assert propose(lab, "zero", "super_proposal", start)["status"] == "pending"
+
+
+def test_finite_policy_limits_unlimited_runs(lab):
+    state, pid, _ = lab
+    service = state.auto_approve
+    service.update_policy(pid, enabled=True, max_sims_per_approval=1)
+    mr, ms = state.quant.master_regular, state.quant.master_super
+    rid = mr.create_run("regular", {"send_cap": None, "project_ref": pid})["id"]
+    mr.stage_candidates(rid, {"expressions": ["close", "open"]})
+    quote = mr.quote(rid, {"selection": {"candidate_ids": ["one"]}})
+    start = {"action": "start", "params": {key: quote[key] for key in ("run_id", "quote_id", "seal")}}
+    start["params"]["expected_revision"] = quote["revision"]
+    sid = ms.create_run("super", {"preview_cap": None, "project_ref": pid})["id"]
+    ms.stage(sid, {"selections": ["own", "other"]})
+    preview = {"action": "preview_selections", "params": dict(START, run_id=sid, expected_revision=2)}
+    for kind, payload in (("master_proposal", start), ("super_proposal", preview)):
+        row = propose(lab, kind, kind, payload)
+        assert row["status"] == "pending"
+        assert service.evaluate(pid, row)["estimated_sims"] == 2
+    state.master_regular.execute_control.assert_not_called()
+    state.master_super.execute_control.assert_not_called()
+
+
+@pytest.mark.parametrize("cap", [0, 3, None])
+def test_campaign_scope_and_cumulative_reservations(lab, cap):
+    state, pid, _ = lab
+    m = state.missions.launch_mission(
+        pid, blueprint_id="regular_evolve", auto_start=False, auto_approve_mode="full_research",
+        send_cap=cap, max_cycles=None,
+    )["mission"]
+    tid = m["thread_id"]
+    state.repo.update_thread(tid, status="running")
+    for key, draft in (
+        ("foreign", {"project_ref": "elsewhere"}),
+        ("expanded", {"scopes": [{"region": "USA"}, {"region": "EUR"}]}),
+        ("settings", {"settings": {"decay": 9}}),
+        ("track", {"track": "ATOM"}),
+        ("first", {}),
+        ("second", {}),
+    ):
+        run = state.quant.master_regular.create_run(key, {"project_ref": pid, "send_cap": 2, **draft})
+        payload = {"action": "start", "params": dict(START, run_id=run["id"])}
+        row = propose(lab, key, "master_proposal", payload, tid)
+        if draft:
+            assert row["status"] == "pending"
+            assert state.auto_approve.evaluate(pid, row)["reason"] == "scope_change_requires_human"
+        else:
+            allowed = cap is None or (cap == 3 and key == "first")
+            assert row["status"] == ("approved" if allowed else "pending")
+            retry, duplicate = state.pending.propose(pid, "agent", "master_proposal", key, payload, key, tid)
+            assert duplicate and retry["id"] == row["id"]
+    expected = {0: 0, 3: 1, None: 2}[cap]
+    usage = state.auto_approve.get_state(pid)["usage_today"]
+    assert usage["auto_sims_used"] == 2 * expected and usage["auto_approved_count"] == expected
+    assert state.master_regular.execute_control.call_count == expected
+
+
+def test_failed_reservation_crossing_midnight(lab, monkeypatch):
+    state, pid, _ = lab
+    state.auto_approve.update_policy(pid, enabled=True)
+    monkeypatch.setattr(auto_approve, "utc_now", lambda: "2026-01-01T23:59:59.000Z")
+    start = {"action": "start", "params": START}
+    propose(lab, "paid", "master_proposal", start)
+
+    def fail(*args, **kwargs):
+        monkeypatch.setattr(auto_approve, "utc_now", lambda: "2026-01-02T00:00:00.000Z")
+        raise BridgeError("WAITING_AUTH", "Session expired")
+
+    state.master_regular.execute_control.side_effect = fail
+    assert propose(lab, "retry", "master_proposal", start)["status"] == "pending"
+    old = state.repo.kv_get(f"auto_approve.usage.{pid}.2026-01-01")
+    today = state.auto_approve.get_state(pid)["usage_today"]
+    assert old["auto_approved_count"] == old["auto_sims_used"] == 1
+    assert today["auto_approved_count"] == today["auto_sims_used"] == 0
+
+
+@pytest.mark.parametrize("env", [None, "false", "0", "true", "1"])
+def test_bot_override_and_write_ceiling(lab, client, monkeypatch, env):
+    state, pid, url = lab
+    if env is None:
+        monkeypatch.delenv("ACE_LAB_BOT_SUBMIT_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("ACE_LAB_BOT_SUBMIT_ENABLED", env)
+    monkeypatch.setattr(state.workspace, "settings", Settings.from_env())
+    default = client.get(url).json()
+    assert not default["policy"]["allow_bot_submit"] and default["daily_submit_cap"] == 4
+    assert not default["bot_submit_effective_enabled"]
+    enabled = env in {"true", "1"}
+    locked = env in {"false", "0"}
+    assert default["bot_submit_env_override"] is (None if env is None else enabled)
+    assert default["bot_submit_global_locked"] is locked
+    assert default["bot_submit_global_enabled"] is enabled
+    assert client.patch(url, json={"enabled": True}).json()["bot_submit_effective_enabled"] is enabled
+    tid = state.repo.create_thread(pid, "mock-acp", "Writable")["id"]
+    readonly = state.repo.create_thread(pid, "mock-acp", "Review", access="read")["id"]
+    payload = {"action": "dispatch_review_batch", "params": DISPATCH}
+    assert client.patch(url, json={"allow_bot_submit": True}).json()["bot_submit_effective_enabled"] is not locked
+    with pytest.raises(PermissionError, match="access_denied"):
+        propose(lab, "readonly", "submission_proposal", payload, readonly)
+    assert propose(lab, "unscoped", "submission_proposal", payload)["status"] == "pending"
+    row = propose(lab, "writable", "submission_proposal", payload, tid)
+    assert row["status"] == ("pending" if locked else "approved")
+    assert state.submission_hub.dispatch_review_batch.call_count == int(not locked)
+    if locked:
+        assert client.get(url).json()["recent_log"][0]["reason"] == "bot_submit_global_locked"
+
+
+def test_bot_settings_are_operator_only(lab, client, monkeypatch, tmp_path):
+    state, pid, url = lab
+    monkeypatch.setenv("ACE_LAB_BOT_SUBMIT_ENABLED", "yes")
+    with pytest.raises(ValueError, match="ACE_LAB_BOT_SUBMIT_ENABLED"):
+        Settings.from_env()
+    monkeypatch.delenv("ACE_LAB_BOT_SUBMIT_ENABLED")
+    monkeypatch.setenv("ACE_LAB_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "lab.toml").write_text("bot_submit_enabled = true")
+    assert Settings.from_env().bot_submit_enabled
+    for cap in (False, True, -1, 1.5, "4"):
+        assert client.patch(url, json={"daily_submit_cap": cap}).status_code == 422
+    assert client.patch(url, json={"rules": {"allow_bot_submit": True}}).status_code == 422
+    assert client.patch(url, json={"allow_bot_submit": 1}).status_code == 422
+    for preset in ("full_research", "zero_spend", "custom"):
+        state.auto_approve.update_policy(pid, enabled=True, preset=preset)
+        assert not state.auto_approve.get_state(pid)["bot_submit_effective_enabled"]
+    for selector in ("#submit", "#confirm", "#%63onfirm"):
+        assert state.permissions.evaluator("ace_lab_webview_act", "execute", {
+            "action": "click", "selector": selector,
+        }) == ("deny", "zero_auto_submit")
+    assert all("allow_bot_submit" not in json.dumps(t["inputSchema"]) for t in list_tool_descriptors())
+    tid = state.repo.create_thread(pid, "mock-acp", "Lead")["id"]
+    result = dispatch_tool(
+        "ace_lab_hub_propose_dispatch",
+        dict(DISPATCH, title="Review", idempotency_key="operator", allow_bot_submit=True),
+        state=state, project_id=pid, thread_id=tid,
+    )
+    assert result["isError"] and not state.auto_approve.get_state(pid)["policy"]["allow_bot_submit"]

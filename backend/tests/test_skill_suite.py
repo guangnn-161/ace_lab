@@ -593,3 +593,23 @@ def test_installed_suite(client):
                 for text in (detail["playbook_md"], body):
                     assert "ZERO auto-submit" in text and "only a human" in text.lower()
     assert "# Research workflow" in service.load_playbook("ace-research-guide")
+
+
+def test_webview_only_for_official_material_and_human_auth(client):
+    from ace_lab.mcp_server.server import WEBVIEW_GUIDANCE, list_tool_descriptors
+    from ace_lab.orchestrator.supervisor import _DESKTOP_ENVIRONMENT
+
+    tools = list_tool_descriptors()
+    webview = [tool for tool in tools if tool["name"].startswith("ace_lab_webview_")]
+    assert len(tools) == 85 and len(webview) == 5
+    assert "NEVER use WebView to search alphas" in WEBVIEW_GUIDANCE
+    assert "human sign-in/Persona verification" in WEBVIEW_GUIDANCE
+    assert WEBVIEW_GUIDANCE in _DESKTOP_ENVIRONMENT
+    assert all(WEBVIEW_GUIDANCE in tool["description"] for tool in webview)
+    directory = client.app.state.skills.directory
+    for path in (
+        "ace-webview-research/SKILL.md", "ace-webview-research/playbook.md",
+        "ace-webview-research/references/webview-safety.md", "ace-research-guide/SKILL.md",
+        "ace-research-guide/playbook.md", "wqb-data-discovery/playbook.md",
+    ):
+        assert WEBVIEW_GUIDANCE in (directory / path).read_text(encoding="utf-8")

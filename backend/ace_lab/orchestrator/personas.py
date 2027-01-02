@@ -33,8 +33,13 @@ class PersonaService:
 
     def _read(self, persona_id: str) -> tuple[PersonaProfile, str]:
         path = ensure_safe_subpath(self.directory, f"{persona_id}.md")
-        if path.stem != persona_id or path.parent != self.directory.resolve() or not path.is_file():
-            raise ValueError("Unknown persona")
+        if path.stem != persona_id or path.parent != self.directory.resolve():
+            raise ValueError("Invalid persona path")
+        if not path.is_file():
+            return PersonaProfile(
+                id="default", name="Default", description="No additional role instructions.",
+                access="read" if persona_id == "critic" else "read_write",
+            ), ""
         header, body = frontmatter(path, "+++")
         profile = PersonaProfile.model_validate({**tomllib.loads(header), "id": persona_id})
         if persona_id == "critic":

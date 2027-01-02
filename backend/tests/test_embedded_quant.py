@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import httpx
+import pytest
 from ace_lab.api.app import create_app
 from ace_lab.mcp_server.server import dispatch_tool
+from ace_lab.quant.alpha_store import AlphaStore
 from fastapi.testclient import TestClient
 
 
@@ -26,6 +30,10 @@ def _seed_embedded(app):
     quant.brain._expires = time.time() + 3600
     quant.brain._regions = ["USA", "KOR"]
 
+    AlphaStore(quant.db).upsert("U1", {
+        "id": "emb1", "status": "UNSUBMITTED", "region": "USA", "self_corr": .3,
+        "prod_corr": .3, "powerpool_corr": .2, "checks": [{"name": "QUALITY", "result": "PASS"}],
+    }, source="evidence", official=True)
     pts_a = [{"date": f"2024-01-0{d}", "pnl": float(v)} for d, v in [(1, 0), (2, 10), (3, 15), (4, 30), (5, 32)]]
     pts_b = [{"date": f"2024-01-0{d}", "pnl": float(v)} for d, v in [(1, 0), (2, 20), (3, 30), (4, 60), (5, 64)]]
     with quant.db.connect() as conn:
@@ -148,3 +156,171 @@ def test_embedded_quant_end_to_end(settings, monkeypatch):
         assert not lb.get("isError") and lb["brain_calls"] == 0
         hub = dispatch_tool("ace_lab_hub_overview", {"region": "USA"}, state=app.state)
         assert not hub.get("isError") and hub["brain_calls"] == 0
+
+
+@pytest.fixture
+def governed(client, monkeypatch):
+    state = client.app.state
+    _seed_embedded(client.app)
+    pid = state.workspace.create_project("Hub policy")["id"]
+    tid = state.repo.create_thread(pid, "mock-acp", "Research")["id"]
+    api = f"/api/v1/projects/{pid}/auto-approve"
+    client.patch(api, json={"enabled": True, "allow_bot_submit": True}).raise_for_status()
+    store = AlphaStore(state.quant.db)
+    store.upsert("U1", {
+        "id": "emb2", "status": "UNSUBMITTED", "region": "USA", "self_corr": .4,
+        "prod_corr": .3, "powerpool_corr": .2, "checks": [{"name": "QUALITY", "result": "PASS"}],
+    }, source="evidence", official=True)
+    submit = Mock(return_value={"status": "ACTIVE"})
+    monkeypatch.setattr(state.quant.brain, "submit_alpha", submit)
+
+    def call(tool, key, **params):
+        return dispatch_tool("ace_lab_hub_propose_" + tool, dict(title=key, idempotency_key=key, **params),
+                             state=state, project_id=pid, thread_id=tid)
+
+    for aid in ("emb1", "emb2"):
+        stage = call("stage", aid, region="USA", track="REGULAR", alpha_id=aid, live_classify=False)
+        assert stage["auto_approved"], stage
+
+    def preview(key="review", cap=99, ids=("emb1", "emb2")):
+        result = call("review", key, region="USA", selected_alpha_ids=list(ids), daily_cap=cap)
+        batch = result["receipt"]["response"]
+        assert batch["selection"] == [{"alpha_id": aid, "track": "REGULAR"} for aid in ids]
+        assert json.loads(batch["selection_json"]) == batch["selected_alpha_ids"] == list(ids)
+        return batch
+
+    def dispatch(batch, key="final", **changes):
+        args = {"batch_id": batch["id"], "batch_hash": batch["batch_hash"], "pool_hash": batch["pool_hash"],
+                    "alpha_ids": batch["selected_alpha_ids"], "track": "REGULAR"}
+        return call("dispatch", key, **(args | changes))
+
+    return state, pid, tid, api, submit, preview, dispatch
+
+
+@pytest.mark.parametrize(("operator", "agent", "count"), [(4, 99, 2), (1, 99, 1), (4, 1, 1), (0, 99, 0), (4, 0, 0)])
+def test_bot_dispatch_cap_actor_and_scope(governed, client, operator, agent, count):
+    state, pid, tid, api, submit, preview, dispatch = governed
+    policy = client.patch(api, json={"daily_submit_cap": operator}).json()
+    assert policy["bot_submit_effective_enabled"] and policy["daily_submit_cap"] == operator
+    assert not policy["hard_blocked"]
+    assert not AlphaStore(state.quant.db).dossier("U1", "emb1")["zero_auto_submit"]
+    assert not state.quant.rankings.rank_passed_alphas(owner="U1")["zero_auto_submit"]
+    batch = preview(cap=agent)
+    assert batch["daily_submit_cap"] == min(operator, agent)
+    assert dispatch(batch, "wrong-ids", alpha_ids=["emb2"])["status"] == "pending"
+    assert not submit.called
+    result = dispatch(batch)
+    assert result["auto_approved"] and submit.call_count == count
+    receipt = result["receipt"]
+    assert receipt["actor"] == receipt["response"]["confirmed_by"] == "bot_auto_submit"
+    assert state.quant.hub._submitted_today("U1") == count
+    events = state.quant.hub.history()["items"]
+    attempts = [e for e in events if e["batch_id"] == batch["id"] and e["alpha_id"]]
+    assert attempts
+    for event in attempts:
+        assert event["actor_id"] == "bot_auto_submit"
+        info = json.loads(event["evidence_json"])
+        assert info["thread_id"] == tid and info["project_id"] == pid
+        assert info["proposal_id"] == result["pending_write_id"]
+        assert info["policy"]["bot_submit_effective_enabled"]
+        assert info["quota"]["daily_submit_cap"] == min(operator, agent)
+        assert info["alpha"]["checks"][0]["result"] == "PASS"
+    assert client.post("/api/studio/alphas/emb1/submit").status_code == 403
+    assert client.post("/api/studio/submission-hub/review/x/confirm").status_code == 403
+
+
+@pytest.mark.parametrize("change", [{"kill_switch": True}, {"allow_bot_submit": False}, {"daily_submit_cap": 0}])
+def test_live_abort_between_submissions(governed, change):
+    state, pid, _, _, submit, preview, dispatch = governed
+
+    def submit_first(aid):
+        assert aid == "emb1"
+        state.auto_approve.update_policy(pid, **change)
+        return {"status": "SUBMITTED"}
+
+    submit.side_effect = submit_first
+    batch = dispatch(preview())["receipt"]["response"]
+    assert [o["status"] for o in batch["outcomes"]] == ["SUBMITTED", "BLOCKED"]
+    submit.assert_called_once_with("emb1")
+
+
+@pytest.mark.parametrize("problem", [
+    "WARNING", "PENDING", "ERROR", "FAIL", "OTHER", "missing", "empty", "stale", "partial",
+    "ACTIVE", "SUBMITTED", "receipted", "unresolved", "UNKNOWN",
+])
+def test_bot_denies_incomplete_or_duplicate(governed, problem):
+    state, _, _, _, submit, preview, dispatch = governed
+    batch = preview(ids=["emb1"])
+    db = state.quant.db
+    if problem in {"receipted", "unresolved"}:
+        with db.connect() as conn:
+            state.quant.hub._audit(conn, "U1", "USA",
+                                   "SUBMISSION_RECEIPT" if problem == "receipted" else "REVIEW_CONFIRM",
+                                   "OK" if problem == "receipted" else "AMBIGUOUS", alpha_id="emb1")
+    elif problem in {"ACTIVE", "SUBMITTED", "UNKNOWN"}:
+        with db.connect() as conn:
+            conn.execute("UPDATE alpha_records SET status=? WHERE alpha_id='emb1'", (problem,))
+    elif problem == "stale":
+        with db.connect() as conn:
+            conn.execute("UPDATE alpha_records SET evidence_at=1 WHERE alpha_id='emb1'")
+    elif problem == "missing":
+        with db.connect() as conn:
+            conn.execute("UPDATE alpha_records SET freshness='cached' WHERE alpha_id='emb1'")
+    else:
+        checks = [{"name": "QUALITY", "result": problem}]
+        if problem == "empty":
+            checks = []
+        if problem == "partial":
+            checks = [{"name": "NEW", "result": "PASS"}]
+        AlphaStore(db).upsert("U1", {"id": "emb1", "checks": checks}, source="evidence", official=True)
+    result = dispatch(batch)
+    assert result["status"] == "pending" and not submit.called
+    event = state.quant.hub.history()["items"][0]
+    assert event["status"] == "BLOCKED" and event["reason"]
+    assert event["actor_id"] == "bot_auto_submit"
+
+
+def test_human_dispatch_audit_and_unconfirmed_retry(governed, client):
+    state, pid, tid, _, submit, preview, dispatch = governed
+    review = preview(ids=["emb1"])
+    state.auto_approve.update_policy(pid, allow_bot_submit=False)
+    submit.return_value = {}
+    key = dispatch(review)["pending_write_id"]
+    receipt = client.post(f"/api/v1/pending-writes/{key}/approve").json()["receipt"]
+    assert receipt["actor"] == receipt["response"]["confirmed_by"] == "human"
+    event = next(e for e in state.quant.hub.history()["items"] if e["status"] == "AMBIGUOUS")
+    assert event["actor_id"] == "human" and json.loads(event["evidence_json"])["thread_id"] == tid
+    state.auto_approve.update_policy(pid, allow_bot_submit=True)
+    assert dispatch(preview("again", ids=["emb1"]), "retry")["status"] == "pending"
+    submit.assert_called_once_with("emb1")
+
+
+def test_two_batches_share_the_last_slot(governed):
+    state, pid, _, _, submit, preview, dispatch = governed
+    batches = [preview("review-" + aid, ids=[aid]) for aid in ("emb1", "emb2")]
+    state.auto_approve.update_policy(pid, daily_submit_cap=1)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda batch: dispatch(batch, batch["id"]), batches))
+    assert {result["receipt"]["response"]["status"] for result in results} == {"SUBMITTED", "BLOCKED"}
+    assert submit.call_count == state.quant.hub._submitted_today("U1") == 1
+
+
+def test_sealed_project_and_scoped_metadata(governed, client):
+    state, _, _, _, submit, preview, _ = governed
+    batch = preview(ids=["emb1"])
+    other = state.workspace.create_project("Other")["id"]
+    tid = state.repo.create_thread(other, "mock-acp", "Other")["id"]
+    state.auto_approve.update_policy(other, enabled=True)
+    url = "/api/studio/analytics/alpha/emb1/dossier"
+    headers = {"x-ace-lab-project-id": other}
+    assert client.get(url, headers=headers).json()["zero_auto_submit"]
+    state.auto_approve.update_policy(other, allow_bot_submit=True)
+    assert not client.get(url, headers=headers).json()["zero_auto_submit"]
+    result = dispatch_tool("ace_lab_hub_propose_dispatch", {
+        "title": "Cross project", "idempotency_key": "cross", "batch_id": batch["id"],
+        "batch_hash": batch["batch_hash"], "pool_hash": batch["pool_hash"],
+        "alpha_ids": ["emb1"], "track": "REGULAR",
+    }, state=state, project_id=other, thread_id=tid)
+    assert result["status"] == "pending"
+    assert state.auto_approve.get_state(other)["recent_log"][0]["reason"] == "SCOPE_MISMATCH"
+    submit.assert_not_called()

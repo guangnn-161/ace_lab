@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { SessionRequiredBanner } from "../../components/SessionRequiredBanner";
-import { draft, invertExpr, num, object, rows, str, studioPost, type Row } from "../../lib/studioApi";
-import { Card, display, metric, Table, useStudio, useTask, type QuantProps } from "./shared";
+import { alphaDossierPath, draft, invertExpr, num, object, rows, str, studioPost, type Row } from "../../lib/studioApi";
+import { Card, display, Feedback, metric, Properties, Table, useStudio, useTask, type QuantProps } from "./shared";
 
 function Pnl({ data }: { data: unknown }) {
   const points = rows(object(data).pnl ?? data, "points").flatMap(p => {
@@ -26,11 +26,72 @@ function Pnl({ data }: { data: unknown }) {
   </figure>;
 }
 
+export function EvidenceBadge({ value, count }: { value: string; count?: number }) {
+  const label = value.toUpperCase();
+  const color = label === "PASS" ? "grade-S" : ["FAIL", "ERROR"].includes(label) ? "grade-C"
+    : label === "OFFICIAL" ? "grade-A" : label === "CACHED" ? "" : "grade-B";
+  return <span className={"readiness-badge " + color}>{label}{count != null && " " + count}</span>;
+}
+
+function localTime(seconds: unknown) {
+  return typeof seconds === "number" && seconds > 0 ? new Date(seconds * 1000).toLocaleString() : "—";
+}
+
+export function AlphaDetail({ id, legacy, close }: { id: string; legacy: boolean; close: () => void }) {
+  const resource = useStudio(alphaDossierPath(id, legacy));
+  const d = object(resource.data);
+  const drawer = useRef<HTMLElement>(null);
+  useEffect(() => {
+    drawer.current?.focus({ preventScroll: true });
+    drawer.current?.scrollIntoView({ block: "start" });
+  }, []);
+  const themes = ["themes", "pyramids", "competitions"].flatMap(kind =>
+    rows(d[kind]).map(row => ({ ...row, kind: kind.slice(0, -1), name: row.name || row.id })));
+  const tests = rows(d.submission_tests);
+  return <section className="stack rankings-drawer" tabIndex={-1} ref={drawer} aria-label={"Alpha Detail " + id}
+    onKeyDown={e => { if (e.key === "Escape") close(); }}>
+    <div className="row wrap"><h2 className="grow">Alpha Detail · {id}</h2>
+      {resource.data !== undefined && <><span>{display(d.status)} · {display(d.alpha_type)}</span>
+        <EvidenceBadge value={str(d.freshness)} /></>}
+      <button onClick={close}>Close</button>
+    </div>
+    <Feedback resource={resource} />
+    {resource.data !== undefined && <>
+      <Properties data={{ source: d.source, created_at: localTime(d.created_at), synced_at: localTime(d.synced_at),
+        evidence_at: localTime(d.evidence_at), updated_at: localTime(d.updated_at) }} />
+      {(d.alpha_type === "SUPER" && (d.selection || d.combo) ? ["selection", "combo"] : ["formula"]).map(k =>
+        <div key={k} className="stack"><b>{k[0].toUpperCase() + k.slice(1)}</b>
+          <code style={{ whiteSpace: "pre-wrap" }}>{display(d[k])}</code></div>)}
+      <Properties data={{ region: d.region, universe: d.universe, delay: d.delay, neutralization: d.neutralization,
+        decay: d.decay, truncation: d.truncation, test_period: d.test_period, fields: d.fields, datasets: d.datasets }} />
+      <h3>Metrics &amp; correlations</h3>
+      <Properties data={{ sharpe: metric(d.sharpe), fitness: metric(d.fitness), turnover: metric(d.turnover, true),
+        returns: metric(d.returns, true), margin: metric(d.margin), drawdown: metric(d.drawdown, true),
+        sub_universe_sharpe: metric(d.sub_universe_sharpe), two_year_sharpe: metric(d.two_year_sharpe),
+        self_corr: metric(d.self_corr), prod_corr: metric(d.prod_corr), powerpool_corr: metric(d.powerpool_corr) }} />
+      <h3>Submission checks · {d.all_checks_pass ? "Official checks passed" : "Not cleared"}</h3>
+      {tests.length ? <div className="scroll ledger"><table>
+        <thead><tr><th>Check</th><th>Result</th><th>Value</th><th>Limit</th><th>Message</th></tr></thead>
+        <tbody>{tests.map((t, i) => <tr key={i}><td>{display(t.name)}</td>
+          <td><EvidenceBadge value={display(t.result)} /></td><td>{display(t.value)}</td>
+          <td>{display(t.limit)}</td><td>{display(t.message)}</td></tr>)}</tbody>
+      </table></div> : <p>No checks stored.</p>}
+      <h3>Themes · multiplier {metric(d.theme_multiplier)}</h3>
+      <Table data={themes} columns={{ kind: "Kind", name: "Name", multiplier: "Multiplier" }} />
+      <h3>Lineage</h3>
+      <Table data={rows(d.lineage)} columns={{ source: "Source", job_id: "Job", run_id: "Run", round_no: "Round",
+        candidate_id: "Candidate", parent_alpha_id: "Parent", trial_id: "Trial" }} />
+      <h3>Cached PnL</h3>
+      <Pnl data={{ source: "Local", points: d.pnl_points }} />
+    </>}
+  </section>;
+}
+
 export function ResultDetail({ row, close, ask, update, go }: QuantProps & { row: Row; close: () => void }) {
   const id = str(row.alpha_id);
   const region = str(row.region);
   const expr = str(row.expr);
-  const pnl = useStudio(id ? "analytics/alpha/" + encodeURIComponent(id) + "/pnl" : "");
+  const pnl = useStudio(id ? alphaDossierPath(id) : "");
   const task = useTask();
   const [kind, setKind] = useState("near-miss");
   const [scan, setScan] = useState<Row>();
@@ -55,10 +116,10 @@ export function ResultDetail({ row, close, ask, update, go }: QuantProps & { row
   return <section className="panel stack drawer">
     <div className="row"><h2 className="grow">Detail &amp; PnL · {display(id)}</h2><button onClick={close}>Close</button></div>
     <code>{display(expr)}</code>
-    <p>{display(region)} · Sharpe {metric(row.sharpe)} · Fitness {metric(row.fitness)} · Checks{" "}
-      {row.passed === true ? "Pass" : row.passed === false ? "Fail" : "—"}</p>
+    <p>{display(region)} · Sharpe {metric(row.sharpe)} · Fitness {metric(row.fitness)} · Simulation gate{" "}
+      {row.passed === true ? "Qualified" : row.passed === false ? "Not qualified" : "—"}</p>
     {Array.isArray(row.reasons) && row.reasons.length > 0 && <p>{display(row.reasons)}</p>}
-    {id ? <Card title="PnL" resource={pnl}><Pnl data={pnl.data} /></Card> : <p>This result has no alpha ID.</p>}
+    {id ? <Card title="Cached PnL" resource={pnl}><Pnl data={{ source: "Local", points: object(pnl.data).pnl_points }} /></Card> : <p>This result has no alpha ID.</p>}
     <div className="row wrap">
       <button disabled={!expr} onClick={() => stage(invertExpr(expr))}>Invert -(expr) → Alpha Lab</button>
       <button disabled={!expr} onClick={async () => {

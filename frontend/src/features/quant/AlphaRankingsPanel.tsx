@@ -1,15 +1,21 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import { SessionContext, SessionRequiredBanner } from "../../components/SessionRequiredBanner";
-import { draft, object, str, StudioError, studioFetch, studioPost, type Row } from "../../lib/studioApi";
-import type { AlphaRankingsResponse, DataOptionsResponse, RankedAlpha, RankedAlphaVariant } from "../../lib/types";
+import { SubmissionStatus } from "../../lib/submission";
+import { alphaDatabasePath, draft, object, str, StudioError, studioFetch, studioJobResult, studioPost, type Row } from "../../lib/studioApi";
+import type { AlphaPage, AlphaRankingsResponse, DataOptionsResponse, RankedAlpha, RankedAlphaVariant } from "../../lib/types";
+import { AlphaDetail, EvidenceBadge } from "./ResultDetail";
 import { Card, display, metric, useStudio, type QuantProps } from "./shared";
 
 type Track = RankedAlpha["track"];
 const tracks = { POWER_POOL: "Power Pool", REGULAR: "Regular", ATOM: "Atom (est.)", SUPER: "SuperAlphas" };
 const components = ["margin", "turnover", "quality", "parsimony", "readiness"] as const;
 
-type Action = "Sync Unsubmitted" | "Corr & PnL";
+type Action = "Sync Unsubmitted" | "Corr & PnL" | "Incremental Sync";
 function jobSummary(action: Action, result: Row) {
+  if (action === "Incremental Sync") {
+    const skipped = Array.isArray(result.unsupported) && result.unsupported.length ? " · Unsupported filters " + result.unsupported.join(", ") : "";
+    return `Synced ${display(result.count)} alphas${skipped}`;
+  }
   if (action === "Sync Unsubmitted") {
     return ["fetched", "inserted", "updated", "skipped"].map(k => `${k} ${display(result[k])}`).join(" · ");
   }
@@ -57,15 +63,20 @@ function useRankingJob(refresh: () => void) {
       try {
         const job = await studioFetch<Row>("analytics/jobs/" + encodeURIComponent(jobId), { signal });
         if (signal.aborted) return;
-        if (job.status === "queued" || job.status === "running") {
+        const status = str(job.status).toLowerCase();
+        const result = studioJobResult(job);
+        if (result.error_code === "WAITING_AUTH" || job.error === "SessionExpired") {
+          refresh();
+          fail(new StudioError("WAITING_AUTH", 0, "Sign in to resume from the last saved page."));
+        } else if (status === "queued" || status === "running") {
           setState({ busy: true, message: [action, job.status, str(job.message),
             job.total && `${job.done ?? 0}/${job.total}`].filter(Boolean).join(" · ") });
           timer = window.setTimeout(() => poll(jobId), 1500);
-        } else if (job.status === "done") {
+        } else if (status === "done" || status === "completed") {
           stop();
-          setState({ message: jobSummary(action, object(job.result)) });
+          setState({ message: jobSummary(action, result) });
           refresh();
-        } else if (job.status === "cancelled") {
+        } else if (status === "cancelled") {
           stop();
           setState({ message: action + " cancelled." });
         } else {
@@ -207,7 +218,91 @@ Readiness ${row.readiness} ${row.readiness_reasons.join(", ")}. Expression: ${ro
   </section>;
 }
 
+const filters = {
+  status: ["UNSUBMITTED", "SUBMITTED", "ACTIVE"], alpha_type: ["REGULAR", "SUPER"],
+  delay: ["0", "1"], freshness: ["official", "cached", "stale"],
+  check_result: ["PASS", "FAIL", "PENDING", "ERROR", "WARNING"],
+};
+const sorts = { updated_at: "Updated", created_at: "Created", evidence_at: "Evidence date", alpha_id: "ID",
+  sharpe: "Sharpe", fitness: "Fitness", turnover: "Turnover", margin: "Margin", self_corr: "Self corr",
+  prod_corr: "Prod corr", powerpool_corr: "Power Pool corr", theme_multiplier: "Multiplier" };
+const pageSize = 50;
+
+export function AlphaDatabase() {
+  const [query, setQuery] = useState<Record<string, string>>({});
+  const [offset, setOffset] = useState(0);
+  const [selected, setSelected] = useState("");
+  const resource = useStudio(alphaDatabasePath(query, offset, pageSize));
+  const page = resource.data as AlphaPage | undefined;
+  const job = useRankingJob(() => { setSelected(""); resource.refresh(); });
+  function change(name: string, value: string) {
+    setQuery(prev => ({ ...prev, [name]: value }));
+    move(0);
+  }
+  function move(next: number) {
+    setOffset(next);
+    setSelected("");
+  }
+  const legacy = query.legacy === "true";
+  return <>
+    <div className="rankings-actions">
+      <input type="search" className="grow" aria-label="Search Alpha Database"
+        placeholder="Find an ID, formula, selection, combo, field, dataset or theme"
+        value={query.search ?? ""} onChange={e => change("search", e.target.value)} />
+      <select aria-label="Database scope" value={query.legacy ?? ""} onChange={e => change("legacy", e.target.value)}>
+        <option value="">Current account</option><option value="true">Unscoped legacy snapshots</option>
+      </select>
+      <button disabled={job.busy || legacy} onClick={() => void job.start("Incremental Sync",
+        () => studioPost("my-alphas/sync-incremental"))}>Incremental Sync</button>
+      <span role="status" data-busy={job.busy}>{job.message}</span>
+      <SessionRequiredBanner error={job.error} />
+    </div>
+    <div className="row wrap ranking-filters">
+      {Object.entries(filters).map(([name, options]) => <label key={name}>
+        {({ status: "Status", alpha_type: "Type", delay: "Delay", freshness: "Freshness", check_result: "Check" } as Record<string,string>)[name]}
+        <select value={query[name] ?? ""} onChange={e => change(name, e.target.value)}>
+          <option value="">All</option>{options.map(value => <option key={value} value={value}>{value.toUpperCase()}</option>)}
+        </select></label>)}
+      {["Region", "Universe", "Dataset", "Field", "Theme"].map(label => <label key={label}>{label}
+        <input size={10} value={query[label.toLowerCase()] ?? ""} placeholder="Any"
+          onChange={e => change(label.toLowerCase(), e.target.value)} /></label>)}
+      <button className="quiet" onClick={() => { setQuery({ legacy: query.legacy ?? "" }); move(0); }}>Clear filters</button>
+    </div>
+    <div className="row wrap ranking-filters">
+      <label>Sort by<select value={query.sort_by ?? "updated_at"} onChange={e => change("sort_by", e.target.value)}>
+        {Object.entries(sorts).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+      </select></label>
+      <select aria-label="Sort direction" value={query.sort_dir ?? "desc"} onChange={e => change("sort_dir", e.target.value)}>
+        <option value="desc">Descending</option><option value="asc">Ascending</option>
+      </select>
+      <span className="grow" role="status">{page && (page.total ? `${offset + 1}–${offset + page.items.length} of ${page.total.toLocaleString()}` : "0 results")}</span>
+      <button disabled={!offset} onClick={() => move(offset - pageSize)}>Previous</button>
+      <button disabled={!page || offset + pageSize >= page.total} onClick={() => move(offset + pageSize)}>Next</button>
+    </div>
+    <Card title={legacy ? "Legacy snapshots · no account assigned" : "Local alphas"} resource={resource}>
+      {page && (page.items.length ? <div className="scroll ledger nowrap-table rankings-table"><table>
+        <thead><tr>{["Alpha ID", "Status", "Type", "Scope", "Freshness", "Checks", "Sharpe", "Fitness", "Expression"]
+          .map(label => <th key={label}>{label}</th>)}</tr></thead>
+        <tbody>{page.items.map(r => <tr key={r.alpha_id} className="clickable" data-selected={selected === r.alpha_id}
+          onClick={() => setSelected(selected === r.alpha_id ? "" : r.alpha_id)}>
+          <td><button className="quiet" aria-expanded={selected === r.alpha_id}>{r.alpha_id}</button></td>
+          <td>{r.status}</td><td>{r.alpha_type}</td><td>{display(r.region)} D{display(r.delay)} · {display(r.universe)}</td>
+          <td><EvidenceBadge value={r.freshness} /></td>
+          <td>{(["pending", "error", "fail", "warning", "pass"] as const).map(k =>
+            r[`n_${k}`] > 0 && <EvidenceBadge key={k} value={k} count={r[`n_${k}`]} />)}
+            {!r.n_pending && !r.n_error && !r.n_fail && !r.n_pass && !r.n_warning && "—"}</td>
+          <td className="numeric">{metric(r.sharpe)}</td><td className="numeric">{metric(r.fitness)}</td>
+          <td className="result-expr">{display(r.formula)}</td>
+        </tr>)}</tbody>
+      </table></div> : <p>{legacy ? "No matching legacy snapshots." : "No matches. Clear filters or run Incremental Sync."}</p>)}
+    </Card>
+    {selected && page?.items.some(r => r.alpha_id === selected) &&
+      <AlphaDetail key={selected} id={selected} legacy={legacy} close={() => setSelected("")} />}
+  </>;
+}
+
 export function AlphaRankingsPanel({ ctx, update, go, ask }: QuantProps) {
+  const submitStatus = useContext(SubmissionStatus);
   const [track, setTrack] = useState<Track>("POWER_POOL");
   const [preset, setPreset] = useState("h_margin_turn");
   const [region, setRegion] = useState("");
@@ -240,7 +335,7 @@ export function AlphaRankingsPanel({ ctx, update, go, ask }: QuantProps) {
     }));
   }
   return <>
-    <div className="human" role="note">HUMAN-ONLY TRIAGE · ZERO AUTO-SUBMIT · Power Pool isolated from Regular/ATOM/SuperAlphas</div>
+    <div className="human" role="note">{submitStatus} · Power Pool isolated from Regular/ATOM/SuperAlphas</div>
     <TrackPills labels={tracks} track={track} counts={data?.track_counts} choose={setTrack} />
     <div className="row wrap ranking-filters">
       <label>Preset<select value={preset} onChange={e => setPreset(e.target.value)}>
@@ -259,7 +354,7 @@ export function AlphaRankingsPanel({ ctx, update, go, ask }: QuantProps) {
       <label className="row"><input type="checkbox" checked={dedupe} onChange={e => setDedupe(e.target.checked)} />Dedupe clusters</label>
       <label className="row"><input type="checkbox" checked={conflicts} onChange={e => setConflicts(e.target.checked)} />Include conflicts</label>
     </div>
-    <div className="rankings-actions" role="group" aria-label="Human-only ranking actions">
+    <div className="rankings-actions" role="group" aria-label="Ranking actions">
       <button type="button" disabled={job.busy} onClick={sync}>Sync Unsubmitted</button>
       <button type="button" disabled={job.busy || !top10NeedsCorr.length} onClick={() => check(top10NeedsCorr)}>
         Check Corr &amp; PnL (Top 10)

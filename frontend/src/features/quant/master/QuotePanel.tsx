@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
+import { SubmissionStatus } from "../../../lib/submission";
 import { masterApi, type MasterSelection } from "../../../lib/masterRegularApi";
 import { object, rows, str, type Row } from "../../../lib/studioApi";
 import { Badge, display, Table, useTask } from "../shared";
@@ -27,6 +28,7 @@ export function QuotePanel({
   refresh: () => void;
 }) {
   const task = useTask();
+  const submitStatus = useContext(SubmissionStatus);
   const [proposalCap, setProposalCap] = useState(4);
   const [preflight, setPreflight] = useState<Row>();
   const [quote, setQuote] = useState<Row | undefined>(latestQuote);
@@ -114,7 +116,7 @@ export function QuotePanel({
 
     <section className="panel stack">
       <div className="row wrap">
-        <h2 className="grow">Execution Controls (Human-Only · ZERO Auto-Submit)</h2>
+        <h2 className="grow">Execution Controls</h2>
         {qId && <code title={seal}>Quote {qId.slice(0, 8)} · Seal {seal.slice(0, 12)}…</code>}
       </div>
       {activeQuote && <div className="row wrap">
@@ -161,7 +163,7 @@ export function QuotePanel({
         </button>
       </div>
       <div className="human" role="note">
-        Human-exclusive submission authority: final BRAIN submission and review confirmation are permanently blocked (ZERO_AUTO_SUBMIT).
+        Submission Hub · {submitStatus}. These controls run simulations only.
       </div>
     </section>
 

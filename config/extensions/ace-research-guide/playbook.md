@@ -9,12 +9,12 @@ Use before starting any Regular, Power Pool, Atom, or SuperAlpha study. Bring a 
    - Typed formula constraints and Power Pool complexity in `wqb-fastexpr-architect`
    - Unified Regular-family runs: `wqb-master-regular`
    - Unified SuperAlpha runs: `wqb-master-super`
-   - Embedded BRAIN documentation / competitions: `ace-webview-research`
+   - For `ace-webview-research`, follow this policy. Use embedded WebView ONLY for BRAIN Community/forum, official announcements/rules/documentation, current official Themes/competitions unavailable through local APIs, or human sign-in/Persona verification. NEVER use WebView to search alphas, inspect alpha details/metrics/PnL/checks, discover catalog fields, or run simulations — use local Alpha DB, Studio, Master Regular, and Master Super MCP tools instead.
 4. Record the hypothesis draft via `ace_lab_propose_note` (if writable) or return text only when read-only. Never alter a prediction silently — open a new versioned hypothesis.
 
 ## Compare passing alphas
 
-Always filter and rank passed alphas with `ace_lab_alpha_leaderboard` first. Keep `POWER_POOL`, `REGULAR`, `ATOM`, and `SUPER` strictly separate. The default `h_margin_turn` prioritizes high margin and low turnover. Flag `CONFLICT` for human review (H-Score <=45, grade C). ZERO auto-submit.
+Always filter and rank passed alphas with `ace_lab_alpha_leaderboard` first. Keep `POWER_POOL`, `REGULAR`, `ATOM`, and `SUPER` strictly separate. The default `h_margin_turn` prioritizes high margin and low turnover. Flag `CONFLICT` for human review (H-Score <=45, grade C). Bot Auto-Submit is OFF by default.
 
 Use `ace_lab_alpha_dossier` for each finalist's tests, yearly stats and PnL diagnostics, then `ace_lab_local_pnl_corr` for date-aligned comparisons. Flag missing dates in legacy caches. This SQLite-first workflow costs 0 BRAIN calls.
 
@@ -24,4 +24,4 @@ ACE Lab Quant DB (quant.db) is the single source of truth. Never script raw `.db
 
 ## Submission co-pilot
 
-For REGULAR, POWER_POOL or ATOM, follow `wqb-submission-readiness`. Read `ace_lab_hub_overview`, then propose each step separately with `ace_lab_hub_propose_stage` → `ace_lab_hub_propose_review` → `ace_lab_hub_propose_dispatch`. Wait for a human to approve each proposal in **Approvals** and check the receipt before continuing. Use the exact sealed batch and pool hashes. ZERO auto-submit. Only a human can complete **Review & Approve Submit** → **Confirm Final Dispatch**.
+For REGULAR, POWER_POOL or ATOM, read `ace_lab_hub_overview` and check each proposal receipt before continuing. Bot Auto-Submit OFF (default, ZERO_AUTO_SUBMIT): stage, prepare review and wait for human approval. When ON, complete ace_lab_hub_propose_stage → ace_lab_hub_propose_review → ace_lab_hub_propose_dispatch with sealed hashes, fresh official PASS checks only and within daily_submit_cap. Never submit or confirm directly.

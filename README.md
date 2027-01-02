@@ -1,8 +1,12 @@
-# ACE Lab (v0.1.0)
+# ACE Lab (v0.1.1)
 
 **a fully vibe alpha-ing system**
 
-Local-first multi-agent quantitative research workbench and Electron desktop orchestrator built for **WorldQuant BRAIN** alpha discovery, evolution, ranking, and human-gated governance.
+Local-first multi-agent quantitative research workbench and Electron desktop orchestrator built for **WorldQuant BRAIN** alpha discovery, evolution, ranking, and project governance.
+
+## What’s new in v0.1.1
+
+Telegram alerts cover BRAIN authentication and expiry. The durable Alpha DB supports incremental sync. Local research budgets can be unlimited, and routine approvals can run automatically. Bot Auto-Submit is a separate opt-in. The desktop release includes a docked BRAIN WebView and removes the Persona selector. Agents use WebView only for Community, official notices, rules and documentation, current Themes or competitions unavailable locally, and human sign-in or Persona verification. Use local Alpha DB, Studio and Master tools for alpha research, catalog discovery and simulations.
 
 ## Prerequisites & External Materials (Not Included)
 
@@ -21,10 +25,10 @@ Requirements:
 
 - **Standalone Embedded Quant Engine (`127.0.0.1:8788`)**: FastAPI + SQLite WAL engine covering simulation tracking, local catalog screening, FastExpr validation, correlation checks, and session management with zero external daemon required.
 - **AI Missions & Auto-Orchestrator**: Launch full-workflow research blueprints (`power_pool_hunt`, `regular_evolve`, `atom_single_dataset`, `super_alpha_combo`, `rescue_and_tune`, `submission_prep`) with a 5-stage live stepper (`Discover → Synthesize → Orchestrate → Human Gate → Triage`), auto-resume after approval, `max_cycles` cap, pause-on-rejection, and `Orchestrator Log`.
-- **Auto-Approve Engine (with Immutable `ZERO_AUTO_SUBMIT`)**: Project-level policies (`full_research`, `zero_spend`, `custom`) + per-mission overrides (`inherit`, `full_research`, `zero_spend`, `off`), per-approval and daily UTC simulation caps, **Sweep Pending**, instant **Kill Switch** (disables auto-approve and pauses active missions), and rolling audit log. Final BRAIN submission (`submission_proposal:dispatch_review_batch`) is permanently hard-blocked and always requires explicit human approval.
+- **Auto-Approve** supports project presets, per-mission research overrides, optional UTC simulation limits, Sweep Pending, a kill switch and a rolling audit log. Bot Auto-Submit has separate operator controls.
 - **Live Jobs & Activity Monitor**: Real-time job telemetry (`percent`, `elapsed_ms`, `eta_seconds`, rolling step logs, result summaries, cooperative cancellation) unified across `Quant Jobs`, `Agent Threads`, `Active Missions`, and `Master Runs` — accessible from the global Titlebar `Jobs` slide-over drawer and the full-width `Live Jobs & Activity` tab.
 - **Master Regular & Master SuperAlphas**: Multi-engine Regular orchestration (7 engines across `REGULAR`, `POWER_POOL`, `ATOM`, with a tucked-away `Manual Override` drawer) and SuperAlpha pipeline (`SELECTION` + `COMBO` validation, 0-spend Source Manifest, 8×8 MAP-Elites).
-- **Alpha Rankings & Submission Copilot**: Track-separated H-Score rankings (`POWER_POOL`, `REGULAR`, `ATOM`, `SUPER`) with local PnL correlation and human-gated review batch staging.
+- **Alpha Rankings & Submission Copilot**: Track-separated H-Score rankings (`POWER_POOL`, `REGULAR`, `ATOM`, `SUPER`) with local PnL correlation and governed review batch staging.
 - **85 MCP Tools & 13 Progressive-Disclosure Skills**: Stdio/HTTP MCP server exposing typed research, catalog, master, super, ranking, webview, and governance tools backed by 13 modular skills synced to project workspaces.
 - **Electron Desktop App & WebView Lab**: Native desktop shell with custom `acefile://` protocol, persistent origin-restricted browser tabs, and safe agent web inspection.
 
@@ -110,6 +114,20 @@ On a fresh clone, `.ace-lab/` starts empty (`0` datasets, `0` fields, `0` operat
 3. **Sign in to WorldQuant BRAIN & refresh account scope**: Click **BRAIN · Sign in** on the Titlebar (supports Biometric / Persona verification if prompted), then click **Refresh Account Options** to load valid `region / delay / universe / neutralization` choices for your account.
 4. **Populate the local catalog**: Open **Data & Catalog** and sync **Operators / Datasets / Fields** for your target scope (and optionally sync existing alphas in **Portfolio & Ops**).
 
+### Telegram Notifications Setup
+
+For optional BRAIN sign-in and expiry alerts, create a bot with BotFather, start a chat with it and use your numeric chat ID. In Windows PowerShell, replace the placeholders locally.
+
+```powershell
+setx ACE_LAB_TELEGRAM_BOT_TOKEN "<token_from_BotFather>"
+setx ACE_LAB_TELEGRAM_CHAT_ID "<numeric_chat_id>"
+setx ACE_LAB_TELEGRAM_ENABLED "true"
+```
+
+You can also enable alerts with top-level `telegram_enabled = true` in `config/lab.toml`. Optional environment settings default to `ACE_LAB_TELEGRAM_EXPIRY_WARNING_SECONDS=900`, `ACE_LAB_TELEGRAM_POLL_SECONDS=60.0` and `ACE_LAB_TELEGRAM_MAX_RETRIES=5`.
+
+Open a new terminal after `setx`, restart ACE Lab and check `GET http://127.0.0.1:8788/api/studio/meta/capabilities` for `"telegram_enabled": true`. ACE Lab does **not** auto-load `.env`. No real secrets are stored in the repository. Keep credentials out of source files and logs.
+
 ### 4. CLI Reference
 
 ```powershell
@@ -124,7 +142,8 @@ ace-lab export --project <project_id>
 
 ## Safety Boundaries
 
-- **Immutable `ZERO_AUTO_SUBMIT`**: Final submission actions (`dispatch_review_batch`, `/submit`, `/confirm`) are permanently denied for agents and cannot be enabled by any permission mode, preset, or mission override.
+- **Bot Auto-Submit is OFF by default.** A human can set `allow_bot_submit` through Approvals or `PATCH /api/v1/projects/{project_id}/auto-approve` without restarting. Global `bot_submit_enabled = true` or `ACE_LAB_BOT_SUBMIT_ENABLED=true` also opts in. Explicit environment `false` or `0` locks all projects. Presets, missions and MCP tools cannot grant this permission.
+- Only `ace_lab_hub_propose_dispatch` can request automated dispatch of a sealed review. It requires Auto-Approve on, a writable project thread, the kill switch off, fresh and complete official BRAIN checks with every result `PASS`, and remaining UTC quota. The operator’s `daily_submit_cap` defaults to 4. Zero blocks all submissions. Agents may lower the cap. Each submission rechecks policy and records actor, evidence, quota and outcome in the audit log. Direct Studio, WebView and generic submit or confirm actions stay blocked.
 - **Opt-in Auto-Approve**: New projects start with Auto-Approve **OFF** (`enabled: false`). Enable it in **Approvals** with explicit sim caps and an always-available red **Kill Switch**.
 - **Loopback Only & Secret Redaction**: Services bind strictly to loopback (`127.0.0.1`), API keys are referenced only by environment variable name, and credentials are scrubbed from logs, audit entries, and exports.
 

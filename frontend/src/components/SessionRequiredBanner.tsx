@@ -1,11 +1,13 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { describe } from "../lib/api";
+import { SubmissionStatus } from "../lib/submission";
 import { StudioError, studioFetch } from "../lib/studioApi";
 
 export const SessionContext = createContext({ signIn: () => {}, revision: 0 });
 
 export function SessionRequiredBanner({ error, retry }: { error: unknown; retry?: () => void }) {
   const { signIn, revision } = useContext(SessionContext);
+  const submitStatus = useContext(SubmissionStatus);
   const code = error instanceof StudioError ? error.code : "";
   const waitingAuth = code === "WAITING_AUTH";
   const canRecover = waitingAuth && !!retry;
@@ -72,7 +74,7 @@ export function SessionRequiredBanner({ error, retry }: { error: unknown; retry?
     : regionRequired ? "A verified region selection is required before reading this report."
     : session ? "BRAIN session required — Sign in to unlock live catalog & simulation"
     : code === "studio_offline" ? "Quant engine offline"
-    : code.toLowerCase() === "zero_auto_submit" ? "Final submission is restricted to the researcher on BRAIN." : detail;
+    : code.toLowerCase() === "zero_auto_submit" ? `Submission blocked for this action. ${submitStatus}. Check Approvals.` : detail;
   return <div role={regionRequired ? "status" : "alert"} className="notice row wrap">
     <span className="grow">{message}</span>
     {waitingAuth ? <>

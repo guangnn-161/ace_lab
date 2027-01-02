@@ -11,6 +11,7 @@ from concurrent.futures import CancelledError
 from typing import Any
 from uuid import uuid4
 
+from .alpha_store import AlphaStore
 from .brain import SUPER_MAX_CONCURRENCY, BrainClient, Row, SessionExpired
 from .catalog import CatalogService
 from .db import QuantDB
@@ -43,7 +44,6 @@ _STATES = {
     "resume": "RUNNING",
     "stop": "STOPPED",
     "reconcile": "DRAFT",
-    "preview_selections": "PREVIEWING",
 }
 
 
@@ -100,6 +100,10 @@ class MasterSuperService:
             row["policy"] = json.loads(row.get("policy_json") or "{}")
         except ValueError:
             row["policy"] = {}
+        if row["policy"].get("unlimited_round_size"):
+            row["send_cap"] = None
+        if row["policy"].get("unlimited_previews"):
+            row["preview_cap"] = None
         return row
 
     def list_runs(self, *, state: str | None = None, limit: int = 50) -> dict[str, Any]:
@@ -136,6 +140,19 @@ class MasterSuperService:
         base = draft.get("policy") or draft.get("params") or {}
         policy = {k: v for k, v in base.items() if k not in _DESCRIPTION_KEYS}
         policy.update(_descriptions(base, draft))
+        policy.pop("unlimited_round_size", None)
+        send_cap = draft.get("send_cap", 12)
+        if send_cap is None:
+            send_cap = policy["unlimited_round_size"] = 20
+        if type(send_cap) is not int or send_cap < 0:
+            raise ValueError("Invalid send_cap")
+        policy.pop("unlimited_previews", None)
+        preview_cap = draft.get("preview_cap", 20)
+        if preview_cap is None:
+            policy["unlimited_previews"] = True
+            preview_cap = 0
+        if type(preview_cap) is not int or preview_cap < 0:
+            raise ValueError("Invalid preview_cap")
         scope_keys = ("instrument", "region", "delay", "universe", "neutralization", "decay",
                       "truncation", "selection_limit", "selection_handling", "test_period")
         scopes = draft.get("scopes") or [{k: draft[k] for k in scope_keys if k in draft}]
@@ -146,8 +163,8 @@ class MasterSuperService:
                 policy_json, created_at, updated_at) VALUES (?,?,?,'DRAFT',1,?,1,?,0,?,0,?,?,?,?)""",
                 (
                     owner, rid, str(draft.get("project_ref") or "ace-lab"), strat,
-                    int(draft.get("send_cap") if draft.get("send_cap") is not None else 12),
-                    int(draft.get("preview_cap") or 20),
+                    send_cap,
+                    preview_cap,
                     int(draft.get("max_rounds") or 5), json.dumps(policy), now, now,
                 ),
             )
@@ -371,7 +388,24 @@ class MasterSuperService:
                 round_no = self.list_rounds(run_id)["items"][0]["round_no"]
                 return {"run_id": run_id, "revision": run["revision"], "state": run["state"],
                         "action": action, "job_id": active, "round_no": round_no, "already_running": True}
-            if action == "switch_strategy":
+            if action == "preview_selections":
+                # Preview the staged selections locally without changing the worker state.
+                run = self.get_run(run_id)
+                cap = run["preview_cap"]
+                remaining = -1 if cap is None else cap - run["preview_used"]
+                ids = [r[0] for r in conn.execute(
+                    "SELECT id FROM ms_components WHERE owner=? AND run_id=? AND kind='SELECTION' "
+                    "ORDER BY rowid LIMIT ?", (run["owner"], run_id, remaining),
+                )]
+                owner, rev = self._bump(conn, run_id, payload.get("expected_revision"))
+                used = run["preview_used"] + len(ids)
+                conn.execute(
+                    "UPDATE ms_runs SET preview_used=?, preview_cap=? WHERE owner=? AND id=?",
+                    (used, used if cap is None else cap, owner, run_id),
+                )
+                resp = {"run_id": run_id, "revision": rev, "action": action, "state": run["state"],
+                        "selection_ids": ids, "preview_used": used, "preview_cap": cap}
+            elif action == "switch_strategy":
                 owner, rev = self._bump(conn, run_id, payload.get("expected_revision"))
                 strat = str(payload.get("strategy_id") or "staged_grid")
                 conn.execute("UPDATE ms_runs SET strategy_id=?, config_version=config_version+1 WHERE id=?", (strat, run_id))
@@ -384,7 +418,7 @@ class MasterSuperService:
                 resp = {"run_id": run_id, "revision": rev, "state": state, "action": action}
             if launch:
                 run = self.get_run(run_id)
-                remaining = max(0, run["send_cap"] - run["send_used"])
+                remaining = -1 if run["send_cap"] is None else run["send_cap"] - run["send_used"]
                 # The active job owns this snapshot. Unfinished pairs stay staged for resume.
                 pairs = conn.execute(
                     """SELECT p.id AS pair_id, p.scope_id, s.*, sel.expression AS selection, cmb.expression AS combo
@@ -396,6 +430,10 @@ class MasterSuperService:
                     ORDER BY p.added_at,p.rowid LIMIT ?""", (owner, run_id, remaining),
                 ).fetchall()
                 if pairs:
+                    if run["send_cap"] is None:
+                        # Keep the non-null SQLite ceiling in sync with the full snapshot.
+                        conn.execute("UPDATE ms_runs SET send_cap=send_used+? WHERE owner=? AND id=?",
+                                     (len(pairs), owner, run_id))
                     descriptions = _descriptions(run["policy"], payload.get("policy") or {}, payload)
                     concurrency = min(SUPER_MAX_CONCURRENCY, int(
                         payload.get("concurrency") or run["policy"].get("concurrency") or 2
@@ -433,7 +471,8 @@ class MasterSuperService:
             return resp
 
         summary = {"run_id": run_id, "round_no": round_no, "count": 0, "passed": 0,
-                   "failed": 0, "errors": 0, "send_used": run["send_used"]}
+                   "failed": 0, "errors": 0, "send_used": run["send_used"],
+                   "send_cap": run["send_cap"], "project_ref": run["project_ref"]}
 
         def task(progress, should_cancel):
             # Wait for submit() to return and the job ID to be published.
@@ -458,6 +497,7 @@ class MasterSuperService:
         descriptions: dict[str, str], summary: Row, progress, should_cancel,
     ) -> Row:
         round_no = summary["round_no"]
+        checkpoint = {k: summary[k] for k in ("run_id", "round_no", "project_ref")}
 
         def on_item(item, done, total):
             pair = pairs[item["index"]]
@@ -472,6 +512,8 @@ class MasterSuperService:
                             selection_description=descriptions.get("selection_description"),
                             combo_description=descriptions.get("combo_description"),
                         )
+                except SessionExpired:
+                    raise
                 except Exception:
                     logging.getLogger(__name__).warning(
                         "Could not update SuperAlpha %s descriptions", alpha_id, exc_info=True,
@@ -479,10 +521,13 @@ class MasterSuperService:
             summary["count"] += 1
             summary["send_used"] += 1
             summary[{"PASS": "passed", "FAIL": "failed", "ERROR": "errors"}[status]] += 1
-            progress(done=done, total=total, message=f"Round {round_no} ({pair['region']}) {status}")
+            progress(done=done, total=total, message=f"Round {round_no} ({pair['region']}) {status}",
+                     checkpoint=checkpoint)
 
         outcome = "FAILED"
         try:
+            # A failed job can have no result or completed items. Keep its mission binding.
+            progress(done=0, total=len(pairs), message=f"Round {round_no}", checkpoint=checkpoint)
             dispatch_items = [(self._settings(p), p["selection"], p["combo"]) for p in pairs]
             self.brain.simulate_super_detailed(
                 dispatch_items, concurrency=concurrency, on_item=on_item, should_cancel=should_cancel,
@@ -492,6 +537,7 @@ class MasterSuperService:
             outcome = "PAUSED"
         except SessionExpired:
             outcome = "WAITING_AUTH"
+            summary["error_code"] = outcome
             raise
         finally:
             with self._lock:
@@ -522,6 +568,9 @@ class MasterSuperService:
             if item["ok"] and item["raw"]:
                 _, passed, metrics = self.sim._upsert_alpha(item["raw"], owner)
             if metrics:
+                AlphaStore(conn).lineage(owner, metrics["alpha_id"], source="MS", job_id=job_id,
+                                         run_id=run_id, round_no=round_no, candidate_id=pair_id,
+                                         trial_id=f"r{round_no}")
                 status = "PASS" if passed else "FAIL"
                 checks = _extract_checks(item["raw"])
                 for key in ("returns", "drawdown"):

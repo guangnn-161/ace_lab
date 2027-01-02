@@ -12,9 +12,17 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from ace_lab.api.app import create_app
+from ace_lab.orchestrator.missions import MissionService
 from ace_lab.quant.db import QuantDB
 from ace_lab.quant.jobs import JobRunner
 from fastapi.testclient import TestClient
+
+
+def test_studio_telegram_capability_tracks_notifier(client, monkeypatch):
+    url = "/api/studio/meta/capabilities"
+    assert client.get(url).json()["telegram_enabled"] is False
+    monkeypatch.setattr(client.app.state.telegram, "effective_enabled", True)
+    assert client.get(url).json()["telegram_enabled"] is True
 
 
 def test_mission_lifecycle_and_stage_progress(settings):
@@ -298,7 +306,7 @@ def test_patch_orchestration_and_legacy_defaults(client, mission):
     current, = state.missions.list_missions(pid)
     assert current["cycle"] == 1 and current["auto_orchestrate"] and not current["orchestrator_log"]
     url = f"/api/v1/projects/{pid}/missions/{m['id']}/orchestration"
-    for limit in (0, 11):
+    for limit in (0, -1, True, 1.5, "11"):
         assert client.patch(url, json={"max_cycles": limit}).status_code == 422
     changes = {"max_cycles": 7, "paused": True, "auto_orchestrate": False}
     patched = client.patch(url, json=changes).json()["mission"]
@@ -448,3 +456,93 @@ def test_activity_without_embedded_quant(settings):
         assert not any(activity["summary"].values())
         assert client.get("/api/v1/jobs/missing").status_code == 404
         assert client.post("/api/v1/jobs/missing/cancel").status_code == 404
+
+
+@pytest.mark.parametrize("super_run", [False, True])
+def test_unlimited_chain_and_terminal_replays(client, mission, super_run):
+    state, base, turns = mission
+    pid = base["project_id"]
+    url = f"/api/v1/projects/{pid}/missions"
+    blueprint = "super_alpha_combo" if super_run else "regular_evolve"
+    launch = {"blueprint_id": blueprint, "auto_start": False, "send_cap": None, "max_cycles": None}
+    for field, bad in (("send_cap", -1), ("send_cap", False), ("send_cap", 1.5), ("max_cycles", 0)):
+        assert client.post(url, json={**launch, field: bad}).status_code == 422
+    m = client.post(url, json=launch).json()["mission"]
+    assert m["send_cap"] is None and m["max_cycles"] is None
+    kind = "super" if super_run else "master"
+    run = {"run_id": "run", "project_ref": pid, "count": 1}
+    jobs = []
+    for n in range(18):
+        response = {**run, "job_id": f"job-{n}"}
+        row = {"project_id": pid, "thread_id": m["thread_id"], "status": "approved",
+               "kind": f"{kind}_proposal", "id": f"pw-{n}", "title": "Run"}
+        state.missions.on_pending_resolved(row, {"action": "resume", "response": response})
+        assert turns.empty()
+        job = {"id": response["job_id"], "kind": "master-super-run" if super_run else "master-regular-run",
+               "status": "COMPLETED", "result_json": json.dumps({**run, "round_no": n + 1})}
+        jobs.append(job)
+        state.missions.on_job_completed(job)
+        tid, prompt = turns.get(timeout=3)
+        assert tid == m["thread_id"] and f"ace_lab_{kind}_propose_resume" in prompt
+    # Replay after the first entries roll off the log, without a round number or in-memory state.
+    restarted = MissionService(state.repo, state.workspace, state.supervisor, state.events)
+    for job in reversed(jobs):
+        restarted.on_job_completed({**job, "result_json": json.dumps(run)})
+    restarted.on_pending_resolved(row, {"action": "resume", "response": {**run, "job_id": "job-0"}})
+    current = restarted._find(pid, m["id"])
+    assert len(current["orchestrator_log"]) == 30 and "active_job_id" not in current
+    assert current["cycle"] == 19 and not current["paused"] and turns.empty()
+
+
+@pytest.mark.parametrize(("kind", "status", "error"), [
+    ("master-regular-run", "COMPLETED", "WAITING_AUTH"),
+    ("master-super-run", "FAILED", "SessionExpired"),
+    ("master-super-run", "FAILED", "HTTP_429"),
+    ("master-regular-run", "COMPLETED", "HTTP_429"),
+])
+def test_pause_then_resume_after_recovery(client, mission, kind, status, error):
+    state, base, turns = mission
+    pid = base["project_id"]
+    super_run = kind == "master-super-run"
+    blueprint = "super_alpha_combo" if super_run else "regular_evolve"
+    m = state.missions.launch_mission(
+        pid, blueprint_id=blueprint, auto_start=False, send_cap=None, max_cycles=None,
+    )["mission"]
+    url = f"/api/v1/projects/{pid}/missions/{m['id']}"
+    row = {"project_id": pid, "thread_id": m["thread_id"], "status": "approved",
+           "kind": "super_proposal" if super_run else "master_proposal", "id": "pw", "title": "Run"}
+    meta = {"run_id": "run", "project_ref": pid}
+    state.missions.on_pending_resolved(row, {"action": "start", "response": {**meta, "job_id": "first"}})
+    failure = {"id": "first", "kind": kind, "status": status, "error": error,
+               "checkpoint_json": json.dumps({"meta": meta}),
+               "result_json": json.dumps({"final_state": error} if status == "COMPLETED" else {})}
+    state.missions.on_job_completed(failure)
+    current = state.missions._find(pid, m["id"])
+    assert current["paused"] and current["cycle"] == 1 and turns.empty()
+    state.auto_approve.set_kill_switch(pid, True, state.missions)
+    assert client.patch(url + "/orchestration", json={"paused": False}).status_code >= 400
+    assert client.post(url + "/continue", json={}).status_code >= 400
+    state.auto_approve.set_kill_switch(pid, False, state.missions)
+    resumed = client.patch(url + "/orchestration", json={"paused": False}).json()["mission"]
+    assert not resumed["paused"] and resumed["max_cycles"] is None
+    state.missions.on_pending_resolved(
+        {**row, "id": "next"}, {"action": "resume", "response": {**meta, "job_id": "second"}}
+    )
+    state.missions.on_job_completed({"id": "second", "kind": kind, "status": "COMPLETED",
+                                     "result_json": json.dumps({**meta, "count": 1})})
+    assert turns.get(timeout=3)[0] == m["thread_id"]
+    state.missions.on_job_completed(failure)
+    current = state.missions._find(pid, m["id"])
+    assert not current["paused"] and current["cycle"] == 2 and turns.empty()
+
+
+def test_explicit_null_and_large_mission_limits(client, mission):
+    state, base, _ = mission
+    assert base["send_cap"] == 100
+    url = f"/api/v1/projects/{base['project_id']}/missions"
+    body = {"blueprint_id": "regular_evolve", "auto_start": False, "send_cap": 6001, "max_cycles": 51}
+    m = client.post(url, json=body).json()["mission"]
+    assert m["send_cap"] == 6001 and m["max_cycles"] == 51
+    updated = client.patch(f"{url}/{m['id']}/orchestration", json={"max_cycles": None}).json()["mission"]
+    assert updated["max_cycles"] is None
+    assert state.missions._find(base["project_id"], m["id"])["max_cycles"] is None

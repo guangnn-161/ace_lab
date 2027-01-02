@@ -59,7 +59,7 @@ export function SuperQuotePanel({
     <section className="panel stack" style={{ gap: 10 }}>
       <div className="row wrap">
         <h2 className="grow" style={{ margin: 0 }}>Sealed Quote Builder</h2>
-        <span className="badge">Single-sim only · Max conc 3 · ZERO auto-submit</span>
+        <span className="badge">Single-sim only · Max conc 3</span>
       </div>
       <div className="row wrap" style={{ gap: 10 }}>
         <label className="stack" style={{ gap: 4 }}>

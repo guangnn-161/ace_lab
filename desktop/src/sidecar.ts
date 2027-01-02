@@ -38,9 +38,45 @@ const runtime = {
   probe: (origin: string, timeout: number) => healthy(timeout, origin),
   launch: (args: string[], cwd: string, env: NodeJS.ProcessEnv): ChildProcess =>
     spawn(resolvePython(env), args, {
-      cwd, env, windowsHide: true, stdio: "ignore",
+      cwd, env, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
     }),
 };
+
+function startupTimeout(env: NodeJS.ProcessEnv) {
+  const ms = Number(env.ACE_LAB_STARTUP_TIMEOUT_MS);
+  return Number.isInteger(ms) && ms > 0 ? Math.min(600_000, Math.max(1_000, ms)) : 120_000;
+}
+
+function captureStartupStderr(child: ChildProcess) {
+  const limit = 2048;
+  const lines: string[] = [];
+  let partial: string | null = "";
+  const append = (line: string) => {
+    line = line.replace(/[\x00-\x1f\x7f]/g, " ").trim();
+    if (!line) return;
+    // Drop sensitive lines in full, including URL queries and multi-value headers.
+    if (/token|api[ _-]?key|cookie|authorization|bearer|pass(?:word|wd|phrase)|pwd|secret|https?:\/\/|\?\S+=/i.test(line))
+      line = "[redacted]";
+    lines.push(line);
+    while (lines.length > 20 || Buffer.byteLength(lines.join("\n")) > limit) lines.shift();
+  };
+  const collect = (chunk: string) => {
+    for (const [index, part] of chunk.split("\n").entries()) {
+      if (index) {
+        append(partial ?? "[truncated]");
+        partial = "";
+      }
+      // Skip an oversized line until newline, so we never lose a credential label.
+      if (partial !== null) partial = partial.length + part.length > limit ? null : partial + part;
+    }
+  };
+  child.stderr?.setEncoding("utf8").on("data", collect);
+  return () => {
+    child.stderr?.off("data", collect).resume();
+    append(partial ?? "[truncated]");
+    return lines.length ? "\n" + lines.join("\n") : "";
+  };
+}
 
 async function terminate(child?: ChildProcess) {
   if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -149,7 +185,7 @@ export class DualSidecar {
   }
 
   private async ensure(service: Service) {
-    const deadline = this.io.now() + 15000;
+    const deadline = this.io.now() + startupTimeout(this.io.env);
     if (this.stopping || await this.io.probe(service.url, 1000) || this.stopping) return;
     if (service.child) return;
     service.error = undefined;
@@ -161,28 +197,42 @@ export class DualSidecar {
       service.error = "Service could not start";
       return;
     }
+    const finishStderr = captureStartupStderr(child);
     const current = () => service.generation === generation && service.child === child;
-    const ended = () => {
-      if (!current()) return;
-      ++service.generation;
-      service.child = undefined;
-      service.error = "Service stopped";
-    };
-    child.once("exit", ended);
-    child.once("close", ended);
-    child.on("error", () => {
-      if (!child.pid) ended();
-      else if (current()) service.error = "Service process error";
+    const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+    const exited = new Promise<string>(resolve => {
+      const ended = (code?: number | null, signal?: NodeJS.Signals | null) => {
+        if (!current()) return;
+        ++service.generation;
+        service.child = undefined;
+        service.error = "Service stopped";
+        resolve(`Service exited during startup (${signal ?? code ?? "spawn failed"})`);
+      };
+      child.once("exit", ended);
+      child.once("close", ended);
+      child.on("error", () => {
+        if (!child.pid) ended();
+        else if (current()) service.error = "Service process error";
+      });
     });
-    while (current() && !this.stopping && this.io.now() < deadline) {
-      await this.io.wait(Math.min(250, deadline - this.io.now()));
-      if (!current() || this.stopping) return;
-      const remaining = deadline - this.io.now();
-      if (remaining > 0 && await this.io.probe(service.url, Math.min(1000, Math.ceil(remaining)))) return;
-    }
-    if (current() && !this.stopping) {
+    const poll = async () => {
+      while (current() && !this.stopping && this.io.now() < deadline) {
+        await this.io.wait(Math.min(250, deadline - this.io.now()));
+        if (!current() || this.stopping) return;
+        const remaining = deadline - this.io.now();
+        if (remaining > 0 && await this.io.probe(service.url, Math.min(1000, Math.ceil(remaining)))) return true;
+      }
+    };
+    const result = await Promise.race([exited, poll()]);
+    if (typeof result === "string") {
+      // Node can deliver the last stderr bytes between exit and close.
+      await Promise.race([closed, sleep(50)]);
+      service.error = result + finishStderr();
+    } else if (!result && current() && !this.stopping) {
       await this.release(service);
-      service.error = "Service health check timed out";
+      service.error = "Service health check timed out" + finishStderr();
+    } else {
+      finishStderr();
     }
   }
 

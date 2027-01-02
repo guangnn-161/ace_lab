@@ -1,7 +1,8 @@
 import { useCallback, useContext, useEffect, useState } from "react";
 import { SessionContext, SessionRequiredBanner } from "../../components/SessionRequiredBanner";
 import { SUPER_STRATEGY_IDS, superApi, type SuperDraftInput, type SuperStrategyId } from "../../lib/masterSuperApi";
-import { num, object, rows, scopeLabel, str, type Row } from "../../lib/studioApi";
+import { num, rows, scopeLabel, str, studioFetch, type Row } from "../../lib/studioApi";
+import type { LocalBudgetDraft } from "../../lib/types";
 import { Badge, display, Sections, useTask, type QuantProps, type SectionProps } from "./shared";
 import { SuperEnginesMapPanel } from "./super/SuperEnginesMapPanel";
 import { SuperEvidencePanel } from "./super/SuperEvidencePanel";
@@ -45,6 +46,8 @@ export function MasterSuperView({
   const [newStrategy, setNewStrategy] = useState<SuperStrategyId>("selection_sweep");
   const [sendCap, setSendCap] = useState(15);
   const [previewCap, setPreviewCap] = useState(20);
+  const [unlimitedSends, setUnlimitedSends] = useState(false);
+  const [unlimitedPreviews, setUnlimitedPreviews] = useState(false);
   const [maxRounds, setMaxRounds] = useState(3);
   const [selLimit, setSelLimit] = useState(1000);
   const [selHandling, setSelHandling] = useState<"POSITIVE" | "NON_ZERO" | "NON_NAN">("POSITIVE");
@@ -90,12 +93,13 @@ export function MasterSuperView({
   }
 
   function createDraft() {
-    const draft: SuperDraftInput = {
+    const draft: LocalBudgetDraft<SuperDraftInput> = {
+      project_ref: projectId,
       strategy_id: newStrategy,
       params: {},
       seed: 42,
-      send_cap: sendCap,
-      preview_cap: previewCap,
+      send_cap: unlimitedSends ? null : sendCap,
+      preview_cap: unlimitedPreviews ? null : previewCap,
       max_rounds: maxRounds,
       scopes: [{
         instrument: ctx.instrument || "EQUITY",
@@ -111,7 +115,11 @@ export function MasterSuperView({
       }],
     };
     void task.run(async () => {
-      const created = await superApi.createRun(draft, projectId);
+      const created = await studioFetch<Row>("master-super/runs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(projectId && { "X-Ace-Lab-Project-Id": projectId }) },
+        body: JSON.stringify({ request_id: crypto.randomUUID(), draft }),
+      });
       const rid = str(created.run_id);
       setCreating(false);
       await update(() => ({ active_super_run_id: rid }));
@@ -121,7 +129,6 @@ export function MasterSuperView({
 
   const revision = num(detail?.revision) ?? 0;
   const activeStrategy = str(detail?.strategy_id);
-  const remaining = object(detail?.remaining);
 
   return <div className="stack quant" style={{ gap: 12 }}>
     <header className="row wrap" style={{ gap: 10 }}>
@@ -150,6 +157,8 @@ export function MasterSuperView({
 
     {creating && <section className="panel stack" style={{ gap: 10 }}>
       <h2 style={{ margin: 0 }}>Create Draft SuperAlpha Run (0 BRAIN Spend)</h2>
+      <small>Round size depends on staged pairs and remaining sends. BRAIN runs one simulation per request,
+        with up to 3 concurrent requests. Set the campaign budget in AI Missions.</small>
       <div className="row wrap" style={{ gap: 10 }}>
         <label className="stack" style={{ gap: 4 }}>
           <small>Engine</small>
@@ -157,9 +166,17 @@ export function MasterSuperView({
             {SUPER_STRATEGY_IDS.map(s => <option key={s} value={s}>{s}</option>)}
           </select>
         </label>
-        <label className="stack" style={{ gap: 4 }}><small>Send Cap</small><input type="number" min={0} max={200} value={sendCap} onChange={e => setSendCap(Number(e.target.value))} style={{ width: 80 }} /></label>
-        <label className="stack" style={{ gap: 4 }}><small>Preview Cap</small><input type="number" min={0} max={500} value={previewCap} onChange={e => setPreviewCap(Number(e.target.value))} style={{ width: 80 }} /></label>
-        <label className="stack" style={{ gap: 4 }}><small>Max Rounds</small><input type="number" min={1} max={20} value={maxRounds} onChange={e => setMaxRounds(Number(e.target.value))} style={{ width: 80 }} /></label>
+        <label className="stack" style={{ gap: 4 }}><small>Run budget (sims)</small><input type="number" min={0} step={1} disabled={unlimitedSends} value={sendCap} onChange={e => setSendCap(Math.max(0, Math.trunc(Number(e.target.value) || 0)))} style={{ width: 80 }} /></label>
+        <label className="row">
+          <input type="checkbox" checked={unlimitedSends} onChange={e => setUnlimitedSends(e.target.checked)} />
+          Unlimited sends (local)
+        </label>
+        <label className="stack" style={{ gap: 4 }}><small>Preview Cap</small><input type="number" min={0} step={1} disabled={unlimitedPreviews} value={previewCap} onChange={e => setPreviewCap(Math.max(0, Math.trunc(Number(e.target.value) || 0)))} style={{ width: 80 }} /></label>
+        <label className="row">
+          <input type="checkbox" checked={unlimitedPreviews} onChange={e => setUnlimitedPreviews(e.target.checked)} />
+          Unlimited previews (local)
+        </label>
+        <label className="stack" style={{ gap: 4 }}><small>Max Rounds</small><input type="number" min={1} step={1} value={maxRounds} onChange={e => setMaxRounds(Number(e.target.value))} style={{ width: 80 }} /></label>
         <label className="stack" style={{ gap: 4 }}><small>Selection Limit</small><input type="number" min={10} max={10000} value={selLimit} onChange={e => setSelLimit(Number(e.target.value))} style={{ width: 90 }} /></label>
         <label className="stack" style={{ gap: 4 }}>
           <small>Handling</small>
@@ -179,8 +196,8 @@ export function MasterSuperView({
       <Badge value={str(detail.state)} />
       <span>Engine: <strong>{activeStrategy}</strong></span>
       <span>Rev: <strong>{revision}</strong></span>
-      <span>Send: <strong>{display(detail.send_used)}/{display(detail.send_cap)}</strong> (rem {display(remaining.send)})</span>
-      <span>Preview: <strong>{display(detail.preview_used)}/{display(detail.preview_cap)}</strong> (rem {display(remaining.preview)})</span>
+      <span>Run usage <strong>{display(detail.send_used)} / {detail.send_cap === null ? "Unlimited (local)" : display(detail.send_cap)}</strong></span>
+      <span>Preview usage <strong>{display(detail.preview_used)} / {detail.preview_cap === null ? "Unlimited (local)" : display(detail.preview_cap)}</strong></span>
     </section>}
 
     <Sections tabs={TABS} section={section} choose={choose} />

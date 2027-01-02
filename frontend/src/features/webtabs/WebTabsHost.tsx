@@ -38,12 +38,16 @@ function TabIcon({ src }: { src?: string }) {
 
 export const WebTabsHost = forwardRef<WebTabsHandle, Props>(function WebTabsHost({ active, modalOpen, onTab }, ref) {
   const viewport = useRef<HTMLDivElement>(null);
+  // The main process outlives renderer reloads and host remounts.
+  const generation = useRef(Math.floor((performance.timeOrigin + performance.now()) * 1000));
+  const scheduleFit = useRef<() => void>();
   const selectedTab = useRef<HTMLDivElement>(null);
   const omnibox = useRef<HTMLInputElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const [tabs, setTabs] = useState<WebViewTabInfo[]>([]);
   const currentTabs = useRef(tabs);
   const [id, setId] = useState("");
+  const selection = useRef(0);
   const [input, setInput] = useState("");
   const [error, setError] = useState("");
   const [findId, setFindId] = useState("");
@@ -57,6 +61,10 @@ export const WebTabsHost = forwardRef<WebTabsHandle, Props>(function WebTabsHost
   const zoom = tab?.zoomFactor ?? 1;
   const report = (err: unknown) => setError(describe(err));
 
+  function hideViews() {
+    void web.hideAll(++generation.current).catch(report);
+  }
+
   // Native events can arrive in the same render batch as an open or close.
   function replaceTabs(next: WebViewTabInfo[]) {
     currentTabs.current = next;
@@ -65,7 +73,12 @@ export const WebTabsHost = forwardRef<WebTabsHandle, Props>(function WebTabsHost
   function updateTab(target: string, changes: Partial<WebViewTabInfo>) {
     replaceTabs(currentTabs.current.map(t => t.id === target ? { ...t, ...changes } : t));
   }
+  function selectTab(target: string) {
+    ++selection.current;
+    setId(target);
+  }
   function removeTab(target: string) {
+    ++selection.current;
     const index = currentTabs.current.findIndex(t => t.id === target);
     const left = currentTabs.current.filter(t => t.id !== target);
     replaceTabs(left);
@@ -82,7 +95,7 @@ export const WebTabsHost = forwardRef<WebTabsHandle, Props>(function WebTabsHost
     const loading = web.open({ id, url });
     replaceTabs([...currentTabs.current, { id, url, title: "", loading: true, visible: false,
       canGoBack: false, canGoForward: false, zoomFactor: 1 }]);
-    setId(id);
+    selectTab(id);
     try { await loading; }
     catch (err) {
       if (!currentTabs.current.some(t => t.id === id)) return;
@@ -96,11 +109,14 @@ export const WebTabsHost = forwardRef<WebTabsHandle, Props>(function WebTabsHost
     if (!isDesktop()) return;
     let disposed = false;
     async function sync(target?: string) {
+      const ticket = ++selection.current;
       const list = (await web.list()).filter(t => t.id !== studioId);
       if (disposed) return;
       const existing = currentTabs.current;
       const added = list.filter(t => (!target || t.id === target) && !existing.some(old => old.id === t.id));
       replaceTabs([...existing, ...added]);
+      // A pending RPC activation must not undo a newer selection or close.
+      if (ticket !== selection.current) return;
       if (target && list.some(t => t.id === target)) setId(target);
       else setId(old => old || added.find(t => t.visible)?.id || added[0]?.id || "");
     }
@@ -109,6 +125,7 @@ export const WebTabsHost = forwardRef<WebTabsHandle, Props>(function WebTabsHost
     const unsubscribe = web.onEvent(e => {
       if (e.id === studioId) return;
       switch (e.type) {
+        case "viewport_changed": scheduleFit.current?.(); break;
         case "new_tab":
           // Window opens identify the source. RPC opens identify the new native view.
           if (currentTabs.current.some(t => t.id === e.id)) void open(e.value).catch(report);
@@ -151,33 +168,55 @@ export const WebTabsHost = forwardRef<WebTabsHandle, Props>(function WebTabsHost
   }, [finding, id]);
 
   useLayoutEffect(() => {
-    if (modalOpen) { void web.hideAll().catch(report); return; }
     const node = viewport.current;
-    if (!id || id === studioId || !node || !active) return;
-    let shown = false;
+    if (!active || modalOpen || !id || id === studioId || !node) {
+      hideViews();
+      return;
+    }
+    let frame: number | undefined;
+    const containers = [node.closest(".web-host"), node.closest(".workspace"), node.closest("main"), node.closest(".app")];
     const fit = () => {
-      const { x, y, width, height } = node.getBoundingClientRect();
-      if (!width || !height) {
-        if (shown) void web.hide({ id }).catch(report);
-        shown = false;
-        return;
+      frame = undefined;
+      if (scheduleFit.current !== schedule) return;
+      if (!node.isConnected || !currentTabs.current.some(t => t.id === id)) return hideViews();
+      // Native children do not inherit CSS overflow clipping when an ancestor scrolls.
+      let { left: x, top: y, right, bottom } = node.getBoundingClientRect();
+      for (const container of containers) {
+        if (!container) continue;
+        const box = container.getBoundingClientRect();
+        x = Math.max(x, box.left);
+        y = Math.max(y, box.top);
+        right = Math.min(right, box.right);
+        bottom = Math.min(bottom, box.bottom);
       }
-      void web.bounds({ id, x: Math.round(x), y: Math.round(y),
-        width: Math.round(x + width) - Math.round(x), height: Math.round(y + height) - Math.round(y),
-      }).catch(report);
-      if (!shown) void web.show({ id }).catch(report);
-      shown = true;
+      const width = right - x, height = bottom - y;
+      if (width <= 0 || height <= 0) return hideViews();
+      void web.present({ id, x, y, width, height, generation: ++generation.current }).catch(report);
     };
-    const observer = new ResizeObserver(fit);
-    observer.observe(node);
-    window.addEventListener("resize", fit);
-    fit();
+    const schedule = () => {
+      if (frame === undefined) frame = requestAnimationFrame(fit);
+    };
+    scheduleFit.current = schedule;
+    const observer = new ResizeObserver(schedule);
+    for (const target of [node, ...containers]) {
+      if (target) observer.observe(target);
+    }
+    window.addEventListener("resize", schedule);
+    window.addEventListener("scroll", schedule, true);
+    window.addEventListener("transitionend", schedule, true);
+    schedule();
     return () => {
+      scheduleFit.current = undefined;
       observer.disconnect();
-      window.removeEventListener("resize", fit);
-      void web.hide({ id }).catch(() => { /* closed tab */ });
+      window.removeEventListener("resize", schedule);
+      window.removeEventListener("scroll", schedule, true);
+      window.removeEventListener("transitionend", schedule, true);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      hideViews();
     };
   }, [id, active, modalOpen]);
+  // A layout commit can move the viewport without resizing any observed box.
+  useLayoutEffect(() => { scheduleFit.current?.(); });
 
   async function navigate(raw: string) {
     setError("");
@@ -185,6 +224,7 @@ export const WebTabsHost = forwardRef<WebTabsHandle, Props>(function WebTabsHost
     await web.navigate({ id, url: address(raw) });
   }
   function close(target: string) {
+    hideViews();
     removeTab(target);
     void web.close({ id: target }).catch(report);
   }
@@ -242,7 +282,7 @@ export const WebTabsHost = forwardRef<WebTabsHandle, Props>(function WebTabsHost
       {tabs.map(t => {
         const title = t.title || new URL(t.url).hostname;
         return <div key={t.id} ref={t.id === id ? selectedTab : null} className="web-tab row" data-active={t.id === id}>
-          <button className="row" aria-pressed={t.id === id} title={t.url} onClick={() => { setId(t.id); setError(""); }}>
+          <button className="row" aria-pressed={t.id === id} title={t.url} onClick={() => { selectTab(t.id); setError(""); }}>
             {t.loading ? <i className="web-spinner" /> : <TabIcon src={t.favicon} />}<span>{title}</span>
           </button>
           <button aria-label={"Close " + title} onClick={() => close(t.id)}>×</button>

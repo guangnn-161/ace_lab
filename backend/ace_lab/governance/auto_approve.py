@@ -1,12 +1,60 @@
 """Project and mission approval policy with immutable human gates and UTC budgets."""
 
 import json
+import re
 import sqlite3
 import threading
-from types import MappingProxyType
+from contextlib import contextmanager
+from contextvars import ContextVar
+from types import EllipsisType, MappingProxyType
+from typing import TypedDict
 
 from ..db.repository import LabRepository, Row, utc_now
 from ..redaction import redact_obj
+
+
+class AutoApprovePolicy(TypedDict):
+    enabled: bool
+    kill_switch: bool
+    allow_bot_submit: bool
+    daily_submit_cap: int | None
+    preset: str
+    rules: Row
+    max_sims_per_approval: int | None
+    max_daily_auto_sims: int | None
+    updated_at: str
+
+
+# Internal context only. Neither MCP arguments nor HTTP request bodies select an actor.
+_context: ContextVar[Row | None] = ContextVar("submission_context", default=None)
+
+
+def submission_context() -> Row:
+    return _context.get() or {}
+
+
+@contextmanager
+def submission_scope(service, project_id, *, actor="human", row=None):
+    token = _context.set({"service": service, "project_id": project_id, "actor": actor, "row": row})
+    try:
+        yield
+    finally:
+        _context.reset(token)
+
+
+def zero_auto_submit(db) -> bool:
+    context = submission_context()
+    service = context.get("service") or getattr(db, "auto_approve", None)
+    if service is None:
+        return True
+    project_id = context.get("project_id")
+    if not project_id:
+        projects = service.repo.list_projects()
+        if len(projects) != 1:
+            return True
+        project_id = projects[0]["id"]
+    return not service.submission_policy(project_id)["bot_submit_effective_enabled"]
+
 
 PRESETS = MappingProxyType(
     {
@@ -24,17 +72,32 @@ PRESETS = MappingProxyType(
 
 def classify(kind: str, payload: Row) -> tuple[str, str | None, str | None]:
     """Classify before consulting any configurable policy or mission override."""
-    action = payload.get("action") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return "unknown", None, "unknown_proposal_type"
+    action = payload.get("action")
     if not isinstance(action, str):
         action = None
+    if kind == "submission_proposal" and action == "dispatch_review_batch":
+        return "bot_submit", action, None
+    if kind == "bridge_proposal" and action != "stage_draft":
+        return "blocked_external", action, "external_bridge_requires_human"
+    words = set(re.findall(r"[a-z0-9]+", f"{kind} {action or ''}".lower()))
+    if words & {"submit", "dispatch", "confirm"}:
+        return "blocked_submit", action, "zero_auto_submit"
+    if words & {"credential", "credentials", "auth", "authentication", "security", "permission",
+                "permissions", "signout", "logout", "forget", "password", "token", "secret",
+                "login", "signin", "reauth", "oauth"} or {"sign", "out"} <= words:
+        return "blocked_security", action, "security_requires_human"
+    if words & {"scope", "scopes"}:
+        return "blocked_scope", action, "scope_change_requires_human"
+    if words & {"external", "cost", "purchase", "billing", "charge", "payment"}:
+        return "blocked_external", action, "external_bridge_requires_human"
+    if words & {"delete", "clear", "prune", "drop", "reset", "destroy", "wipe"}:
+        return "blocked_destructive", action, "destructive_requires_human"
     match kind, action:
-        case "submission_proposal", "dispatch_review_batch":
-            return "blocked_submit", action, "zero_auto_submit"
         case "bridge_proposal", "stage_draft":
             return "local_writes", action, None
-        case "bridge_proposal", _:
-            return "blocked_external", action, "external_bridge_requires_human"
-        case (("note" | "memory" | "watch" | "dashboard"), _):
+        case (("note" | "memory" | "watch" | "dashboard"), None) if "action" not in payload:
             return "local_writes", action, None
         case (
             ("master_proposal" | "super_proposal"),
@@ -70,19 +133,43 @@ class AutoApproveService:
         self.quant = quant
         self._lock = threading.RLock()
 
-    def _policy(self, project_id: str) -> Row:
-        return self.repo.kv_get(
+    def _policy(self, project_id: str) -> AutoApprovePolicy:
+        policy = self.repo.kv_get(
             f"auto_approve.policy.{project_id}",
             {
                 "enabled": False,
                 "kill_switch": False,
                 "preset": "full_research",
                 "rules": dict(PRESETS["full_research"]),
-                "max_sims_per_approval": 30,
-                "max_daily_auto_sims": 120,
+                "max_sims_per_approval": None,
+                "max_daily_auto_sims": None,
                 "updated_at": utc_now(),
             },
         )
+
+        policy.setdefault("allow_bot_submit", False)
+        policy.setdefault("daily_submit_cap", 4)
+        return policy
+
+    def submission_policy(self, project_id: str, policy: AutoApprovePolicy | None = None) -> Row:
+        if policy is None:
+            policy = self._policy(project_id)
+        settings = self.workspace.settings
+        override = settings.bot_submit_env_override
+        global_enabled = settings.bot_submit_enabled if override is None else override
+        effective = (
+            override is not False and policy["enabled"] is True and policy["kill_switch"] is False
+            and (global_enabled or policy["allow_bot_submit"] is True)
+        )
+        return {
+            "enabled": policy["enabled"], "kill_switch": policy["kill_switch"],
+            "allow_bot_submit": policy["allow_bot_submit"],
+            "daily_submit_cap": policy["daily_submit_cap"],
+            "bot_submit_effective_enabled": effective,
+            "bot_submit_global_enabled": global_enabled,
+            "bot_submit_global_locked": override is False,
+            "bot_submit_env_override": override,
+        }
 
     def _usage(self, project_id: str, day: str) -> Row:
         return self.repo.kv_get(
@@ -127,17 +214,23 @@ class AutoApproveService:
             "estimated_sims": ev.get("estimated_sims", 0),
             "mission_id": ev.get("mission_id"),
         }
+        if ev["category"] == "bot_submit":
+            entry.update(actor="bot_auto_submit", thread_id=row.get("thread_id"), outcome=ev.get("outcome"),
+                         proposal_id=row.get("id"), policy=self.submission_policy(project_id))
         safe = redact_obj(entry, self.workspace.settings.katyusha_token)
         _put(db, key, [safe, *self.repo.kv_get(key, [])[:99]])
 
     def get_state(self, project_id: str) -> Row:
         self.workspace.get_project(project_id)
         with self._lock:
+            policy = self._policy(project_id)
+            submit = self.submission_policy(project_id, policy)
             return {
-                "policy": self._policy(project_id),
+                **submit,
+                "policy": {**policy, **submit},
                 "usage_today": self._usage(project_id, utc_now()[:10]),
                 "recent_log": self.repo.kv_get(f"auto_approve.log.{project_id}", [])[:100],
-                "hard_blocked": ["submission_proposal:dispatch_review_batch"],
+                "hard_blocked": [] if submit["bot_submit_effective_enabled"] else ["submission_proposal:dispatch_review_batch"],
             }
 
     def update_policy(
@@ -146,16 +239,29 @@ class AutoApproveService:
         *,
         enabled: bool | None = None,
         kill_switch: bool | None = None,
+        allow_bot_submit: bool | None = None,
+        daily_submit_cap: int | None | EllipsisType = ...,
         preset: str | None = None,
         rules: Row | None = None,
-        max_sims_per_approval: int | None = None,
-        max_daily_auto_sims: int | None = None,
+        max_sims_per_approval: int | None | EllipsisType = ...,
+        max_daily_auto_sims: int | None | EllipsisType = ...,
+        missions=None,
     ) -> Row:
         self.workspace.get_project(project_id)
         with self._lock, self.repo.connection(write=True) as db:
             policy = self._policy(project_id)
             if enabled and policy["kill_switch"] and kill_switch is not False:
                 raise ValueError("kill_switch_active")
+            if allow_bot_submit is not None:
+                if type(allow_bot_submit) is not bool:
+                    raise ValueError("Invalid allow_bot_submit")
+                policy["allow_bot_submit"] = allow_bot_submit
+            if daily_submit_cap is not ...:
+                if daily_submit_cap is not None and (
+                    type(daily_submit_cap) is not int or not 0 <= daily_submit_cap < 2**63
+                ):
+                    raise ValueError("Invalid daily_submit_cap")
+                policy["daily_submit_cap"] = daily_submit_cap
             if kill_switch is not None:
                 policy["kill_switch"] = kill_switch
             if enabled is not None:
@@ -177,12 +283,18 @@ class AutoApproveService:
                 policy["preset"] = preset
                 if preset in PRESETS:
                     policy["rules"] = dict(PRESETS[preset])
-            if max_sims_per_approval is not None:
-                policy["max_sims_per_approval"] = max(0, min(500, int(max_sims_per_approval)))
-            if max_daily_auto_sims is not None:
-                policy["max_daily_auto_sims"] = max(0, min(5000, int(max_daily_auto_sims)))
+            for key, cap in (("max_sims_per_approval", max_sims_per_approval),
+                             ("max_daily_auto_sims", max_daily_auto_sims)):
+                if cap is ...:
+                    continue
+                if cap is not None and (type(cap) is not int or cap < 0):
+                    raise ValueError(f"Invalid {key}")
+                policy[key] = cap
+            paused = missions.pause_for_kill_switch(db, project_id) if kill_switch and missions else []
             policy["updated_at"] = utc_now()
             _put(db, f"auto_approve.policy.{project_id}", policy)
+        for mission in paused:
+            missions._publish_update(mission)
         self._publish(project_id, policy)
         return self.get_state(project_id)
 
@@ -221,9 +333,19 @@ class AutoApproveService:
             with self.quant.db.connect() as db:
                 run = db.execute(f"SELECT * FROM {prefix}_runs WHERE id=?", (run_id,)).fetchone()
                 if run:
+                    policy = json.loads(run["policy_json"])
                     if action == "preview_selections":
-                        return max(1, run["preview_cap"] - run["preview_used"])
+                        count = db.execute(
+                            "SELECT count(*) FROM ms_components WHERE owner=? AND run_id=? AND kind='SELECTION'",
+                            (run["owner"], run_id),
+                        ).fetchone()[0]
+                        if policy.get("unlimited_previews"):
+                            return count
+                        return min(count, run["preview_cap"] - run["preview_used"])
+                    unlimited = bool(policy.get("unlimited_round_size"))
                     remaining = max(0, run["send_cap"] - run["send_used"])
+                    if not unlimited and not remaining:
+                        return 0
                     fresh = 0
                     if params.get("quote_id"):
                         quote = db.execute(
@@ -234,9 +356,22 @@ class AutoApproveService:
                         ).fetchone()
                         if quote and type(quote[0]) is int and quote[0] > 0:
                             fresh = quote[0]
-                    return (
-                        min(fresh, remaining) if fresh and remaining else max(1, remaining or fresh)
-                    )
+                    # A quote cannot shrink the actual staged worker snapshot.
+                    table = "mr_run_candidates" if prefix == "mr" else "ms_pairs"
+                    staged = db.execute(
+                        f"SELECT count(*) FROM {table} WHERE owner=? AND run_id=? AND state='STAGED'",
+                        (run["owner"], run_id),
+                    ).fetchone()[0]
+                    if staged:
+                        return staged if unlimited else min(remaining, staged)
+                    if prefix == "mr" and policy.get("auto_feed_spec") is not None:
+                        from ..quant.formula_search import FormulaSpec
+
+                        count = FormulaSpec.from_dict(policy["auto_feed_spec"]).count
+                        return count if unlimited else min(count, remaining)
+                    if unlimited:
+                        return fresh
+                    return min(fresh, remaining) if fresh and remaining else max(1, remaining or fresh)
         for value in (
             params.get("estimated_sims"),
             params.get("send_cap"),
@@ -245,6 +380,65 @@ class AutoApproveService:
             if type(value) is int and value > 0:
                 return value
         return 1
+
+    def _in_scope(self, project_id: str, kind: str, payload: Row, mission: Row | None) -> bool:
+        def matches(data: Row) -> bool:
+            if any(data.get(key, project_id) != project_id for key in ("project_id", "project_ref")):
+                return False
+            if not mission:
+                return not data.get("mission_id")
+            if data.get("mission_id", mission["id"]) != mission["id"]:
+                return False
+            if data.get("track", mission["track"]) != mission["track"]:
+                return False
+            return all(data.get(k, v) == v for k, v in mission["scope"].items())
+
+        params = payload.get("params", {})
+        if not isinstance(params, dict):
+            return False
+        for data in (payload, params):
+            if not matches(data):
+                return False
+            scopes = data.get("scopes", [])
+            if not isinstance(scopes, list) or any(not isinstance(s, dict) or not matches(s) for s in scopes):
+                return False
+            for key in ("scope", "settings"):
+                if key in data and (not isinstance(data[key], dict) or not matches(data[key])):
+                    return False
+        if kind not in {"master_proposal", "super_proposal"}:
+            return True
+        regular = kind == "master_proposal"
+        if mission and mission["target_view"] != ("master" if regular else "super"):
+            return False
+        run_id = params.get("run_id") or payload.get("run_id")
+        if not run_id:
+            return True
+        if self.quant is None:
+            return mission is None
+        prefix = "mr" if regular else "ms"
+        with self.quant.db.connect() as db:
+            run = db.execute(f"SELECT * FROM {prefix}_runs WHERE id=?", (run_id,)).fetchone()
+            if not run:
+                return mission is None
+            if run["project_ref"] != project_id and (mission or run["project_ref"] != "ace-lab"):
+                return False
+            if not mission:
+                return True
+            if regular and run["track"] != mission["track"]:
+                return False
+            scopes = db.execute(
+                f"SELECT * FROM {prefix}_run_scopes WHERE owner=? AND run_id=?", (run["owner"], run_id)
+            ).fetchall()
+            if regular:
+                from ..quant.trial_ledger import scope_settings
+
+                for scope in scopes:
+                    settings = scope_settings(scope)
+                    settings["instrument"] = settings["instrumentType"]
+                    if not matches(settings):
+                        return False
+                return bool(scopes)
+            return bool(scopes) and all(matches(dict(s)) for s in scopes)
 
     def evaluate(self, project_id: str, row: Row) -> Row:
         try:
@@ -269,17 +463,40 @@ class AutoApproveService:
         if block:
             return result("denied", block)
         policy = self._policy(project_id)
+        if category == "bot_submit":
+            submit = self.submission_policy(project_id, policy)
+            if submit["bot_submit_global_locked"]:
+                return result("denied", "bot_submit_global_locked")
+            if not (submit["allow_bot_submit"] or submit["bot_submit_global_enabled"]):
+                return result("denied", "zero_auto_submit")
+            if not submit["bot_submit_effective_enabled"]:
+                return result("denied", "kill_switch_active" if submit["kill_switch"] else "policy_disabled")
+            thread = self.repo.get("agent_threads", row.get("thread_id"))
+            if (not thread or thread["access"] != "read_write" or thread["project_id"] != project_id
+                    or row.get("project_id") != project_id or not self.repo.get("projects", project_id)):
+                return result("denied", "scope_change_requires_human")
+            if self.quant is None:
+                return result("denied", "external_bridge_requires_human")
         if policy["kill_switch"]:
             return result("denied", "kill_switch_active")
+        if mission and mission.get("paused"):
+            return result("skipped", "mission_paused")
+        if row.get("project_id", project_id) != project_id or not isinstance(payload, dict):
+            return result("denied", "scope_change_requires_human")
+        try:
+            if not self._in_scope(project_id, kind, payload, mission):
+                return result("denied", "scope_change_requires_human")
+        except (sqlite3.Error, ValueError, TypeError) as exc:
+            return result("error", type(exc).__name__)
         mode = (mission or {}).get("auto_approve_mode", "inherit")
         cap = policy["max_sims_per_approval"]
         if mode == "off":
             return result("skipped", "mission_manual_only")
+        if category == "bot_submit":
+            return result("approved", "bot_auto_submit")
         if mode in PRESETS:
             rules = PRESETS[mode]
             reason = "mission_override"
-            if mode == "full_research" and (send_cap := int(mission.get("send_cap") or 0)) > 0:
-                cap = min(cap, send_cap)
         else:
             if not policy["enabled"]:
                 return result("skipped", "policy_disabled")
@@ -291,75 +508,78 @@ class AutoApproveService:
         if category == "paid_simulations":
             try:
                 sims = self.estimate_sims(kind, payload, mission)
-            except sqlite3.Error as exc:
+            except (sqlite3.Error, ValueError, TypeError) as exc:
                 return result("error", type(exc).__name__)
-            if sims > cap:
+            if sims == 0:
+                return result("skipped", "no_remaining_work")
+            if mission and mission.get("send_cap") is not None:
+                used = self.repo.kv_get(f"auto_approve.campaign.{mission['id']}", 0)
+                remaining = mission["send_cap"] - used
+                cap = remaining if cap is None else min(cap, remaining)
+            if cap is not None and sims > cap:
                 return result("skipped", "exceeds_per_approval_sim_cap", sims)
             usage = self._usage(project_id, utc_now()[:10])
-            if usage["auto_sims_used"] + sims > policy["max_daily_auto_sims"]:
+            daily = policy["max_daily_auto_sims"]
+            if daily is not None and usage["auto_sims_used"] + sims > daily:
                 return result("skipped", "exceeds_daily_sim_cap", sims)
         return result("approved", reason, sims)
 
-    @staticmethod
-    def _adjust(db, project_id: str, usage: Row, ev: Row, delta: int) -> None:
-        usage["auto_sims_used"] += delta * ev["estimated_sims"]
-        usage["auto_approved_count"] += delta
-        counts, category = usage["by_category"], ev["category"]
-        counts[category] = counts.get(category, 0) + delta
-        if not counts[category]:
-            del counts[category]
-        _put(db, f"auto_approve.usage.{project_id}.{usage['date']}", usage)
-
     def maybe_approve(self, pending_service, row: Row) -> Row:
-        # BEGIN IMMEDIATE also serializes API and stdio workers sharing the repository.
-        with self._lock, self.repo.connection(write=True) as db:
-            current = db.execute(
-                "SELECT * FROM pending_writes WHERE id=? AND project_id=? AND status='pending'",
-                (row["id"], row["project_id"]),
-            ).fetchone()
-            if not current:
-                return {"approved": False, "decision": "skipped", "reason": "already_resolved"}
-            row = dict(current)
-            project_id = row["project_id"]
-            ev = self.evaluate(project_id, row)
+        project_id = row["project_id"]
+        ev: Row = {}
+
+        def reserve(db, current: Row) -> bool:
+            if current["project_id"] != project_id:
+                raise ValueError("invalid_pending_status")
+            ev.update(self.evaluate(project_id, current))
+            # Hub dispatch has its own per-alpha reservations. Count only completed approvals.
+            if ev["allowed"] and ev["category"] == "bot_submit":
+                return True
+            return record(db, current)
+
+        def record(db, current: Row) -> bool:
             policy = self._policy(project_id)
             if ev["allowed"]:
-                day = utc_now()[:10]
-                usage = self._usage(project_id, day)
+                usage = self._usage(project_id, utc_now()[:10])
                 sims = ev["estimated_sims"]
-                if sims and usage["auto_sims_used"] + sims > policy["max_daily_auto_sims"]:
+                daily = policy["max_daily_auto_sims"]
+                if sims and daily is not None and usage["auto_sims_used"] + sims > daily:
                     ev.update(allowed=False, decision="skipped", reason="exceeds_daily_sim_cap")
                 else:
-                    self._adjust(db, project_id, usage, ev, 1)
-            if not ev["allowed"]:
-                if not (policy["enabled"] or policy["kill_switch"] or ev["decision"] == "denied"):
-                    mission = self._mission(project_id, row.get("thread_id")) or {}
-                    if mission.get("auto_approve_mode", "inherit") == "inherit":
-                        return {**ev, "approved": False}
-                self._audit(db, project_id, row, ev)
-        if not ev["allowed"]:
-            self._publish(project_id, policy)
-            return {**ev, "approved": False}
+                    usage["auto_sims_used"] += sims
+                    usage["auto_approved_count"] += 1
+                    counts, category = usage["by_category"], ev["category"]
+                    counts[category] = counts.get(category, 0) + 1
+                    _put(db, f"auto_approve.usage.{project_id}.{usage['date']}", usage)
+                    if sims and ev["mission_id"]:
+                        key = f"auto_approve.campaign.{ev['mission_id']}"
+                        _put(db, key, self.repo.kv_get(key, 0) + sims)
+            if policy["enabled"] or ev["decision"] != "skipped" or ev["mission_id"]:
+                self._audit(db, project_id, current, ev)
+            return ev["allowed"]
 
-        # Approval commits separately and can synchronously call the mission orchestrator.
         try:
-            approved_row = pending_service.approve(row["id"])
-        except Exception as exc:  # noqa: BLE001 - preserve manual approval after adapter errors
-            reason = getattr(exc, "code", type(exc).__name__)
+            resolved = pending_service.approve(row["id"], reserve=reserve)
+        except Exception as exc:  # Never log upstream exception text.
             if isinstance(exc, ValueError) and str(exc) == "invalid_pending_status":
-                ev.update(allowed=False, decision="skipped", reason="already_resolved")
-            else:
-                ev.update(decision="error", reason=reason, error=reason)
-            outcome = {**ev, "approved": False}
+                return {"approved": False, "decision": "skipped", "reason": "already_resolved"}
+            if not ev:
+                raise
+            reason = getattr(exc, "code", type(exc).__name__)
+            ev.update(allowed=False, decision="error", reason=reason, error=reason)
+            with self.repo.connection(write=True) as db:
+                self._audit(db, project_id, row, ev)
         else:
-            outcome = {**ev, "approved": True, "row": approved_row}
-        with self._lock, self.repo.connection(write=True) as db:
-            if not outcome["approved"]:
-                # Roll back on the reservation's UTC day even if the call crossed midnight.
-                self._adjust(db, project_id, self._usage(project_id, day), ev, -1)
-            self._audit(db, project_id, row, ev)
-        self._publish(project_id, self._policy(project_id))
-        return outcome
+            if ev["allowed"]:
+                if ev["category"] == "bot_submit":
+                    receipt = pending_service.receipt(resolved) or {}
+                    ev["outcome"] = receipt.get("response", {}).get("status")
+                    with self.repo.connection(write=True) as db:
+                        record(db, resolved)
+                ev["row"] = resolved
+        if ev["reason"] != "policy_disabled":
+            self._publish(project_id, self._policy(project_id))
+        return {**ev, "approved": ev["allowed"]}
 
     def sweep_pending(self, pending_service, project_id: str) -> Row:
         self.workspace.get_project(project_id)

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from uuid import uuid4
 
+from .brain import SessionExpired
 from .db import QuantDB
 
 
@@ -185,7 +186,12 @@ class JobRunner:
                 raise TypeError("Expected a job with up to two required arguments")
             self._update(job_id, status="COMPLETED", result_json=json.dumps(result))
         except Exception as exc:  # noqa: BLE001 - isolate arbitrary job failures without logging secrets
-            self._update(job_id, status="FAILED", error=type(exc).__name__)
+            metadata = {}
+            if isinstance(exc, SessionExpired) or (
+                isinstance(exc, PermissionError) and exc.args == ("WAITING_AUTH",)
+            ):
+                metadata["result_json"] = json.dumps({"error_code": "WAITING_AUTH"})
+            self._update(job_id, status="FAILED", error=type(exc).__name__, **metadata)
         finally:
             with self._lock:
                 self._active.pop(job_id, None)

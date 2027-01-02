@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { patch, post, useAction, useEvents, useResource } from "../../lib/api";
-import type { Message, Persona, Status, Telemetry, Thread } from "../../lib/types";
+import type { Message, Status, Telemetry, Thread } from "../../lib/types";
 
 import { MessageContent } from "./MessageContent";
 import { ModelPicker, type ModelSelection } from "./ModelPicker";
@@ -195,13 +195,10 @@ function Conversation({ thread, agents, refresh, revision, onSendToAlphaLab, pre
 export function ThreadPanel({ pid, status, active, select, revision, onSendToAlphaLab, prefillDraft }: Props) {
   const path = "/projects/" + pid + "/threads";
   const threads = useResource<Thread[]>(path, revision);
-  const personas = useResource<Persona[]>("/personas");
   const [creating, setCreating] = useState(false);
   const consumed = useRef<number>();
   const [model, setModel] = useState<ModelSelection>();
-  const [persona, setPersona] = useState("");
   const { run, error, busy } = useAction();
-  const readOnly = persona === "critic" || personas.data?.find(p => p.id === persona)?.access === "read";
   const agents = Object.keys(status?.adapters ?? {});
   const current = threads.data?.find(t => t.id === active?.id) ?? active ?? threads.data?.[0];
   useEffect(() => { if (current !== active) select(current); }, [current, active, select]);
@@ -216,20 +213,20 @@ export function ThreadPanel({ pid, status, active, select, revision, onSendToAlp
         {threads.data?.map(t => <option key={t.id} value={t.id}>{t.parent_thread_id ? "↳ " : ""}{t.title}</option>)}
       </select>
       {current && !creating && <span className={"badge thread-provider" + (current.access === "read" ? " warn" : "")}
-        title={current.agent_id + " · " + (current.persona_id ?? "Default")}>
+        title={current.agent_id}>
         {current.access === "read" ? "Read-only · " : ""}{current.agent_id}
       </span>}
       {current && <button onClick={() => setCreating(!creating)}>{creating ? "Cancel" : "+ New"}</button>}
     </div>
-    <div role="alert">{error || threads.error || personas.error}</div>
+    <div role="alert">{error || threads.error}</div>
     {(creating || !current) ? <form className="rail-content stack" onSubmit={e => {
       e.preventDefault();
       const data = new FormData(e.currentTarget);
       void run(async () => {
         const thread = await post<Thread>(path, {
-          title: data.get("title"), task_type: data.get("task") || null, persona_id: persona || null,
+          title: data.get("title"), task_type: data.get("task") || null, persona_id: null,
           ...model,
-          split_grant: !readOnly && data.get("workers") ? { max_workers: Number(data.get("workers")) } : null,
+          split_grant: data.get("workers") ? { max_workers: Number(data.get("workers")) } : null,
         });
         setModel(undefined);
         select(thread);
@@ -248,12 +245,7 @@ export function ThreadPanel({ pid, status, active, select, revision, onSendToAlp
         <ModelPicker compact value={model} disabled={busy} onSelect={setModel} />
         {model && <button type="button" onClick={() => setModel(undefined)}>Use task route</button>}
       </div>
-      <label>Persona<select value={persona} onChange={e => setPersona(e.target.value)}>
-        <option value="">Default</option>
-        {personas.data?.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-      </select></label>
-      {readOnly ? <span className="badge warn">🔒 READ-ONLY</span> :
-        <label>Split grant · optional<input type="number" min={1} max={8} name="workers" placeholder="Worker limit (1–8)" /></label>}
+      <label>Split grant · optional<input type="number" min={1} max={8} name="workers" placeholder="Worker limit (1–8)" /></label>
       <button className="primary" disabled={busy}>Create thread</button>
     </form> : <Conversation key={current.id} thread={current} agents={agents}
       consumed={consumed} prefillDraft={prefillDraft} onSendToAlphaLab={onSendToAlphaLab}

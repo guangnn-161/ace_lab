@@ -33,7 +33,7 @@ class LaunchMission(BaseModel):
     scope: dict | None = None
     datasets: list[str] = Field(default_factory=list, max_length=100)
     fields: list[str] = Field(default_factory=list, max_length=200)
-    send_cap: int | None = Field(default=None, ge=0, le=500)
+    send_cap: int | None = Field(default=None, ge=0, strict=True)
     agent_id: Agent | None = None
     model_id: ModelId | None = None
     effort: Effort | None = None
@@ -41,14 +41,14 @@ class LaunchMission(BaseModel):
     auto_start: bool = True
     auto_orchestrate: bool = True
     auto_approve_mode: Literal["inherit", "full_research", "zero_spend", "off"] = "inherit"
-    max_cycles: int = Field(default=3, ge=1, le=10)
+    max_cycles: int | None = Field(default=3, ge=1, strict=True)
 
 
 class OrchestrationUpdate(BaseModel):
     auto_orchestrate: bool | None = None
     auto_approve_mode: Literal["inherit", "full_research", "zero_spend", "off"] | None = None
     paused: bool | None = None
-    max_cycles: int | None = Field(default=None, ge=1, le=10)
+    max_cycles: int | None = Field(default=None, ge=1, strict=True)
 
 
 class ContinueMission(BaseModel):
@@ -68,7 +68,7 @@ def list_missions(request: Request, project_id: str):
 
 @router.post("/projects/{project_id}/missions", status_code=201)
 def launch_mission(request: Request, project_id: str, body: LaunchMission):
-    return request.app.state.missions.launch_mission(project_id, **body.model_dump())
+    return request.app.state.missions.launch_mission(project_id, **body.model_dump(exclude_unset=True))
 
 
 @router.patch("/projects/{project_id}/missions/{mission_id}/orchestration")
@@ -76,7 +76,7 @@ def update_orchestration(
     request: Request, project_id: str, mission_id: str, body: OrchestrationUpdate
 ):
     mission = request.app.state.missions.update_orchestration(
-        project_id, mission_id, **body.model_dump()
+        project_id, mission_id, **body.model_dump(exclude_unset=True)
     )
     return {"mission": mission}
 

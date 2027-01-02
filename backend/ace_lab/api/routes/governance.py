@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ...bridge.katyusha import BridgeError
 from ...bridge.submission_hub import Identifier
 from ...db.repository import new_id
+from ...governance.auto_approve import submission_scope
 from ...governance.gates import FORBIDDEN, contains_key
 
 _BRIDGE_STATUS = {
@@ -67,10 +68,12 @@ class AutoApproveUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     enabled: bool | None = None
     kill_switch: bool | None = None
+    allow_bot_submit: bool = False
+    daily_submit_cap: int | None = Field(default=4, ge=0, lt=2**63)
     preset: Literal["full_research", "zero_spend", "custom"] | None = None
     rules: AutoApproveRules | None = None
-    max_sims_per_approval: int | None = Field(default=None, ge=0, le=500)
-    max_daily_auto_sims: int | None = Field(default=None, ge=0, le=5000)
+    max_sims_per_approval: int | None = Field(default=None, ge=0)
+    max_daily_auto_sims: int | None = Field(default=None, ge=0)
 
 
 class KillSwitchBody(BaseModel):
@@ -119,9 +122,10 @@ class HumanDispatch(BaseModel):
 def dispatch_review(request: Request, project_id: str, batch_id: Identifier, body: HumanDispatch):
     state = request.app.state
     state.workspace.get_project(project_id)
-    return state.submission_hub.dispatch_review_batch(
-        batch_id, body.batch_hash, body.pool_hash, confirmation_id=f"human_ui_{new_id()}"
-    )
+    with submission_scope(state.auto_approve, project_id):
+        return state.submission_hub.dispatch_review_batch(
+            batch_id, body.batch_hash, body.pool_hash, confirmation_id=f"human_ui_{new_id()}"
+        )
 
 
 @router.post("/projects/{project_id}/submission-hub/review/{batch_id}/reconcile")
@@ -138,8 +142,11 @@ def auto_approve_state(request: Request, project_id: str):
 
 @router.patch("/projects/{project_id}/auto-approve")
 def update_auto_approve(request: Request, project_id: str, body: AutoApproveUpdate):
+    changes = body.model_dump(exclude_unset=True)
+    if body.rules is not None:
+        changes["rules"] = body.rules.model_dump(exclude_none=True)
     return request.app.state.auto_approve.update_policy(
-        project_id, **body.model_dump(exclude_none=True)
+        project_id, missions=request.app.state.missions, **changes
     )
 
 

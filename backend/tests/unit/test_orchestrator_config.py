@@ -45,9 +45,13 @@ def test_persona_ceiling(settings, tmp_path):
     assert personas.clamp_access("analyst", "read") == "read"
     assert personas.clamp_access(None) == "read_write"
     assert "Never edit" in personas.instructions("critic")
-    for name in ("unknown", "../critic"):
-        with pytest.raises(ValueError):
-            personas.clamp_access(name)
+    assert personas.instructions("unknown") == ""
+    assert personas.clamp_access("unknown", "read") == "read"
+    missing = PersonaService(replace(settings, config_dir=tmp_path))
+    assert missing.clamp_access("critic") == "read"
+    assert missing.instructions("critic") == ""
+    with pytest.raises(ValueError):
+        personas.clamp_access("../critic")
     folder = shutil.copytree(settings.config_dir / "personas", tmp_path / "personas")
     critic = folder / "critic.md"
     critic.write_text(critic.read_text().replace('"read"', '"read_write"'))

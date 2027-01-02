@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+import re
 import threading
 import time
 from collections import deque
@@ -45,6 +46,51 @@ def _read(path: Path) -> Row:
         return result if isinstance(result, dict) else {}
     except (FileNotFoundError, ValueError):
         return {}
+
+
+_SUBMIT_FLAGS = ("ok", "success", "submitted")
+_VERDICT_FIELDS = ("result", "verdict", "outcome", "state", "status")
+_POSITIVE_VERDICTS = {"PASS", "PASSED", "OK", "SUCCESS", "SUCCESSFUL", "SUBMITTED", "ACTIVE", "ACCEPTED"}
+_SUBMIT_FAILURE = re.compile(
+    r"\b(?:fail(?:ed|ures?)?|errors?|rejected|denied|unsubmitted|pending|cancelled|canceled|"
+    r"invalid|conflict|unsuccessful|blocked|not\s+(?:(?:be|successfully)\s+)?"
+    r"(?:submitted|accepted|successful|succeed))\b"
+)
+
+
+def submit_failed(value: Any, field: str = "", *, check_text: bool = False) -> bool:
+    """Veto contradictions anywhere in the response, including individual checks."""
+    if field in _SUBMIT_FLAGS:
+        return value is not True
+    if field in ("error", "errors"):
+        return bool(value)
+    check_text = check_text or field in _VERDICT_FIELDS or field in ("message", "detail", "check", "checks")
+    if isinstance(value, dict):
+        return any(submit_failed(item, key.lower(), check_text=check_text) for key, item in value.items())
+    if isinstance(value, list):
+        return any(submit_failed(item, field, check_text=check_text) for item in value)
+    if field in _VERDICT_FIELDS:
+        if field == "status" and value in (200, 201):
+            return False  # A JSON code alone is neither a failure nor a confirmation.
+        return value is not True and str(value).strip().upper() not in _POSITIVE_VERDICTS
+    if check_text and isinstance(value, str):
+        text = re.sub(r"\bno\s+errors?\b", "", value.lower().replace("_", " ")).strip(" .!")
+        if _SUBMIT_FAILURE.search(text):
+            return True
+        # Opaque detail strings commonly contain private upstream diagnostics.
+        if field == "detail" and text:
+            return not re.search(r"\b(?:success\w*|submitted|accepted)\b", text)
+    return False
+
+
+def _submit_payload(response: httpx.Response) -> Row | None:
+    if not response.content:
+        return {"status": 201} if response.status_code == 201 else {}
+    payload = response.json()
+    # Reserve the exact empty-201 marker for the HTTP client, never the JSON body.
+    if not isinstance(payload, dict) or payload == {"status": 201} or submit_failed(payload):
+        return None
+    return payload
 
 
 def _retry(response: httpx.Response) -> float:
@@ -222,6 +268,7 @@ class BrainClient:
         self._creds = CredentialStore(secrets / "brain_credentials.json")
         self._pending_save: tuple[str, str] | None = None
         self._signed_out_explicitly = False
+        self.auth_event_hook: Callable[[dict], None] | None = None
         self._authenticating: httpx.Client | None = None
         self._session = secrets / "brain_session.json"
         self._status = secrets / "session-status.json"
@@ -264,6 +311,13 @@ class BrainClient:
                     {},
                 )
             )
+
+    def _auth_event(self, kind: str) -> None:
+        try:
+            if self.auth_event_hook is not None:
+                self.auth_event_hook({"type": kind})
+        except Exception:  # noqa: BLE001 - isolate observers and never log their input
+            _log.warning("Authentication notification failed")
 
     def _new_client(self) -> httpx.Client:
         return httpx.Client(
@@ -391,6 +445,7 @@ class BrainClient:
                     "url": url,
                     "biometric_url": url,
                 }
+                self._auth_event("biometric_required")
                 return self.login_status()
         finally:
             with self._lock:
@@ -442,6 +497,7 @@ class BrainClient:
                         self._creds.save(*creds)
                     except OSError:
                         pass  # Keep the verified session even if local storage fails.
+                self._auth_event("authenticated")
                 return self.login_status()
         finally:
             with self._lock:
@@ -644,6 +700,8 @@ class BrainClient:
                 with self._lock:
                     if client is self._client:
                         self._reset()
+                        if not self._signed_out_explicitly:
+                            self._auth_event("AUTH_REQUIRED")
                 error = SessionExpired("BRAIN session expired")
                 error.rejected = True
                 raise error
@@ -658,6 +716,10 @@ class BrainClient:
                 response.raise_for_status()
                 if not delay or method == "POST":
                     return response
+            # Never poll past a failed submit and replace it with a later success.
+            if path.endswith("/submit") and _submit_payload(response) is None:
+                response.raise_for_status()
+                return response
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -772,10 +834,14 @@ class BrainClient:
             client = self._client
         path = f"/alphas/{quote(alpha_id, safe='')}/submit"
         response = self._request("POST", path, client=client)
+        payload = _submit_payload(response)
+        if payload is None:
+            return {}
         if delay := _retry(response):
             time.sleep(delay)
             response = self._request("GET", path, client=client)
-        return response.json() if response.content else {"status": response.status_code}
+            payload = _submit_payload(response)
+        return payload or {}
 
     def simulate_expressions(
         self,
@@ -1075,6 +1141,8 @@ class BrainClient:
         hidden: bool | None = None,
         offset: int = 0,
         limit: int = 50,
+        *,
+        by_submission: bool = False,
     ) -> Row:
         params = {
             "status": status,
@@ -1084,7 +1152,7 @@ class BrainClient:
             "hidden": hidden,
             "offset": offset,
             "limit": limit,
-            "order": "-dateCreated",
+            "order": "-dateSubmitted" if by_submission else "-dateCreated",
         }
         return self._request(
             "GET", "/users/self/alphas", params={k: v for k, v in params.items() if v is not None}

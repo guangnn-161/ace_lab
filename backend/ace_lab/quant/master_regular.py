@@ -12,6 +12,7 @@ from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
+from .alpha_store import AlphaStore
 from .brain import BrainClient, Row, SessionExpired
 from .catalog import CatalogService
 from .db import QuantDB
@@ -99,6 +100,8 @@ class MasterRegularService:
             row["policy"] = json.loads(row.get("policy_json") or "{}")
         except ValueError:
             row["policy"] = {}
+        if row["policy"].get("unlimited_round_size"):
+            row["send_cap"] = None
         return row
 
     def get_run(self, run_id: str) -> dict[str, Any]:
@@ -140,11 +143,14 @@ class MasterRegularService:
                 "settings": draft.get("settings") or {},
             }
         ]
-        send_cap = (
-            int(draft["send_cap"])
-            if draft.get("send_cap") is not None
-            else min(500, max(100, 100 * len(scopes)))
-        )
+        # Only an explicit null opts into replenishment. Omitted budgets stay finite.
+        policy = dict(policy)
+        policy.pop("unlimited_round_size", None)
+        send_cap = draft.get("send_cap", 100 * len(scopes))
+        if send_cap is None:
+            send_cap = policy["unlimited_round_size"] = 100 * len(scopes)
+        if type(send_cap) is not int or send_cap < 0:
+            raise ValueError("Invalid send_cap")
         with self.db.connect() as conn:
             conn.execute(
                 """INSERT INTO mr_runs(owner, id, project_ref, state, revision, strategy_id,
@@ -451,10 +457,12 @@ class MasterRegularService:
         if state == "RUNNING" and not active:
             run = self.get_run(run_id)
             auto = run["policy"].get("auto_feed_spec")
-            if (auto is not None and run["send_used"] < run["send_cap"]
+            remaining = None if run["send_cap"] is None else run["send_cap"] - run["send_used"]
+            if (auto is not None and remaining != 0
                     and not self.list_candidates(run_id, state="STAGED", limit=1)["items"]):
                 spec = FormulaSpec.from_dict(auto)
-                refill = self.feed(run_id, {"spec": {**auto, "count": min(spec.count, run["send_cap"] - run["send_used"])},
+                count = spec.count if remaining is None else min(spec.count, remaining)
+                refill = self.feed(run_id, {"spec": {**auto, "count": count},
                                             "expected_revision": payload.get("expected_revision", run["revision"])})
                 payload = {**payload, "expected_revision": refill["revision"]}
         with self.db.transaction() as conn:
@@ -465,6 +473,17 @@ class MasterRegularService:
             owner, rev = self._bump(conn, run_id, payload.get("expected_revision"), state=state)
             resp = {"run_id": run_id, "revision": rev, "state": state, "action": action}
             if launch:
+                # Freeze the approved snapshot before the asynchronous worker starts.
+                last_staged, staged = conn.execute(
+                    "SELECT coalesce(max(rowid),0), count(*) FROM mr_run_candidates "
+                    "WHERE owner=? AND run_id=? AND state='STAGED'", (owner, run_id),
+                ).fetchone()
+                if run["send_cap"] is None:
+                    # The existing schema requires an integer ceiling >= usage.
+                    conn.execute(
+                        "UPDATE mr_runs SET send_cap=send_used+? WHERE owner=? AND id=?",
+                        (staged, owner, run_id),
+                    )
                 round_no = conn.execute(
                     "SELECT coalesce(max(round_no),0)+1 FROM mr_rounds WHERE owner=? AND run_id=?",
                     (owner, run_id),
@@ -506,7 +525,7 @@ class MasterRegularService:
                 if self._active_jobs.get(run_id) != job_id:
                     return {}
                 self._started.add(job_id)
-            return self._run_round(owner, run_id, round_id, round_no, job_id, progress, should_cancel)
+            return self._run_round(owner, run_id, round_id, round_no, job_id, progress, should_cancel, last_staged)
 
         try:
             job_id = self.jobs.submit("master-regular-run", task)
@@ -523,6 +542,7 @@ class MasterRegularService:
 
     def _run_round(
         self, owner: str, run_id: str, round_id: str, round_no: int, job_id: str, progress, should_cancel,
+        last_staged: int,
     ) -> Row:
         summary = {"run_id": run_id, "round_no": round_no, "count": 0, "passed": 0,
                    "failed": 0, "errors": 0, "results": []}
@@ -537,13 +557,15 @@ class MasterRegularService:
                 staged = conn.execute(
                     """SELECT rc.id,rc.scope_id,rc.candidate_id,rc.reasons_json,c.expression
                     FROM mr_run_candidates rc JOIN mr_candidates c ON c.owner=rc.owner AND c.id=rc.candidate_id
-                    WHERE rc.owner=? AND rc.run_id=? AND rc.state='STAGED' ORDER BY rc.added_at,rc.rowid""",
-                    (owner, run_id),
+                    WHERE rc.owner=? AND rc.run_id=? AND rc.state='STAGED' AND rc.rowid<=?
+                    ORDER BY rc.added_at,rc.rowid""", (owner, run_id, last_staged),
                 ).fetchall()
                 conn.execute("UPDATE mr_rounds SET staged_count=?,job_id=? WHERE owner=? AND id=?",
                              (len(staged), job_id, owner, round_id))
 
             policy = json.loads(run["policy_json"] or "{}")
+            if policy.get("unlimited_round_size"):
+                summary["send_cap"] = None
             remaining = run["send_cap"] - run["send_used"]
             self.ledger.seed_from_history(owner)
             groups = defaultdict(list)
@@ -608,6 +630,7 @@ class MasterRegularService:
             round_state = "COMPLETED"
         except SessionExpired:
             round_state = "WAITING_AUTH"
+            summary["error_code"] = round_state
         except CancelledError:
             round_state = "PAUSED"
         finally:
@@ -631,6 +654,9 @@ class MasterRegularService:
             if item["ok"] and item["raw"]:
                 _, passed, metrics = self.sim._upsert_alpha(item["raw"], owner)
             if metrics:
+                AlphaStore(conn).lineage(owner, metrics["alpha_id"], source="MR", job_id=job_id,
+                                         run_id=summary["run_id"], round_no=round_no,
+                                         candidate_id=cand["candidate_id"], trial_id=cand["claim_id"] or f"r{round_no}")
                 checks = _extract_checks(item["raw"])
                 for key in ("returns", "drawdown"):
                     metrics[key] = _extract_metric(item["raw"], key)
@@ -657,7 +683,7 @@ class MasterRegularService:
             )
             if cand["claim_id"]:
                 self.ledger.record_result(cand["claim_id"], status, metrics.get("alpha_id"))
-            used = min(summary["send_cap"], summary["send_used"] + 1)
+            used = summary["send_used"] + 1
             conn.execute("UPDATE mr_runs SET send_used=?,updated_at=? WHERE owner=? AND id=?",
                          (used, now, owner, summary["run_id"]))
             conn.execute(
@@ -676,7 +702,9 @@ class MasterRegularService:
         run_id = summary["run_id"]
         now = _now()
         final = state
-        if state == "FAILED" or (state == "COMPLETED" and summary["send_used"] < summary["send_cap"]):
+        if state == "FAILED" or (state == "COMPLETED" and (
+            summary["send_cap"] is None or summary["send_used"] < summary["send_cap"]
+        )):
             final = "PAUSED"
         summary["final_state"] = final
         payload = json.dumps(summary)

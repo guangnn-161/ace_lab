@@ -1,8 +1,8 @@
 import { useCallback, useContext, useEffect, useState } from "react";
 import { SessionContext, SessionRequiredBanner } from "../../components/SessionRequiredBanner";
 import { masterApi, STRATEGY_IDS, type MasterDraftInput, type StrategyId } from "../../lib/masterRegularApi";
-import { num, object, rows, scopeLabel, str, type Row } from "../../lib/studioApi";
-import type { ResearchTrack } from "../../lib/types";
+import { num, object, rows, scopeLabel, str, studioFetch, type Row } from "../../lib/studioApi";
+import type { LocalBudgetDraft, ResearchTrack } from "../../lib/types";
 import { CandidatePool } from "./master/CandidatePool";
 import { EvidenceLineage } from "./master/EvidenceLineage";
 import { ExplorationFeed } from "./master/ExplorationFeed";
@@ -60,6 +60,7 @@ export function MasterRegularView({
     (STRATEGY_IDS.includes(ctx.active_strategy as StrategyId) ? ctx.active_strategy : "staged_batch") as StrategyId,
   );
   const [sendCap, setSendCap] = useState(20);
+  const [unlimitedSends, setUnlimitedSends] = useState(false);
   const [catalogCap, setCatalogCap] = useState(10);
   const [maxRounds, setMaxRounds] = useState(3);
   const [overrideOpen, setOverrideOpen] = useState(section === "override");
@@ -123,7 +124,8 @@ export function MasterRegularView({
 
   function createDraft() {
     void task.run(async () => {
-      const draft: MasterDraftInput = {
+      const draft: LocalBudgetDraft<MasterDraftInput> = {
+        project_ref: projectId,
         strategy_id: newStrategy,
         params: {},
         seed: Math.floor(Date.now() % 100000),
@@ -145,11 +147,15 @@ export function MasterRegularView({
             visualization: false,
           },
         ],
-        send_cap: Math.max(0, sendCap),
+        send_cap: unlimitedSends ? null : sendCap,
         catalog_cap: Math.max(0, catalogCap),
         max_rounds: Math.max(1, maxRounds),
       };
-      const created = await masterApi.createRun(draft, projectId);
+      const created = await studioFetch<Row>("master-regular/runs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(projectId && { "X-Ace-Lab-Project-Id": projectId }) },
+        body: JSON.stringify({ request_id: crypto.randomUUID(), draft }),
+      });
       const rid = str(created.run_id);
       setCreating(false);
       await update(() => ({
@@ -172,7 +178,7 @@ export function MasterRegularView({
   const receipts = rows(detail?.receipts);
   const balances = object(detail?.balances);
   const sendUsed = num(detail?.send_used ?? balances.send_used) ?? 0;
-  const sendMax = num(detail?.send_cap ?? balances.send_cap) ?? 0;
+  const sendMax = detail?.send_cap === null ? "Unlimited (local)" : num(detail?.send_cap ?? balances.send_cap) ?? 0;
   const catUsed = num(detail?.catalog_used ?? balances.catalog_used) ?? 0;
   const catMax = num(detail?.catalog_cap ?? balances.catalog_cap) ?? 0;
   const latestQuote = detail?.latest_quote ? object(detail.latest_quote) : undefined;
@@ -202,6 +208,7 @@ export function MasterRegularView({
 
     {creating && <section className="panel stack">
       <h2>Create Master Regular Draft (0 BRAIN spend)</h2>
+      <small>Unlimited removes the local run cap. BRAIN quotas, batch size and concurrency still apply.</small>
       <div className="row wrap">
         <label className="row">Track
           <select value={newTrack} onChange={e => setNewTrack(e.target.value as ResearchTrack)}>
@@ -213,14 +220,18 @@ export function MasterRegularView({
             {STRATEGY_IDS.map(s => <option key={s} value={s}>{s}</option>)}
           </select>
         </label>
-        <label className="row">Send cap
-          <input type="number" min={0} max={500} value={sendCap} onChange={e => setSendCap(Number(e.target.value) || 0)} style={{ width: 72 }} />
+        <label className="row">Run budget (sims)
+          <input type="number" min={0} step={1} disabled={unlimitedSends} value={sendCap} onChange={e => setSendCap(Math.max(0, Math.trunc(Number(e.target.value) || 0)))} style={{ width: 72 }} />
+        </label>
+        <label className="row">
+          <input type="checkbox" checked={unlimitedSends} onChange={e => setUnlimitedSends(e.target.checked)} />
+          Unlimited sends (local)
         </label>
         <label className="row">Catalog cap
-          <input type="number" min={0} max={500} value={catalogCap} onChange={e => setCatalogCap(Number(e.target.value) || 0)} style={{ width: 72 }} />
+          <input type="number" min={0} step={1} value={catalogCap} onChange={e => setCatalogCap(Number(e.target.value) || 0)} style={{ width: 72 }} />
         </label>
         <label className="row">Max rounds
-          <input type="number" min={1} max={50} value={maxRounds} onChange={e => setMaxRounds(Number(e.target.value) || 1)} style={{ width: 64 }} />
+          <input type="number" min={1} step={1} value={maxRounds} onChange={e => setMaxRounds(Number(e.target.value) || 1)} style={{ width: 64 }} />
         </label>
         <button className="primary" disabled={task.busy} onClick={createDraft}>
           {task.busy ? "Creating…" : "Create Draft"}
@@ -234,7 +245,7 @@ export function MasterRegularView({
       <Badge value={runState} />
       <span className="badge">{strategyId}</span>
       <span>Rev <b>{revision}</b></span>
-      <span>Sim budget <b>{sendUsed} / {sendMax}</b></span>
+      <span>Run usage <b>{sendUsed} / {sendMax}</b></span>
       <span>Catalog budget <b>{catUsed} / {catMax}</b></span>
       <span>Pool <b>{candidates.length}</b></span>
       <span>Terms <b>{terms.length}</b></span>

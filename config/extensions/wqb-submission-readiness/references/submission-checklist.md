@@ -1,6 +1,6 @@
 # Human Submission Checklist
 
-ZERO auto-submit. Only a human may submit on WorldQuant BRAIN. Verify every requirement for the exact expression version, settings, account, region, universe, delay, and track.
+ZERO auto-submit by default. Only a human can enable Bot Auto-Submit. Verify every requirement for the exact expression version, settings, account, region, universe, delay, and track.
 
 | Requirement | Regular | Power Pool | Atom | SuperAlpha |
 |---|---|---|---|---|
@@ -13,4 +13,4 @@ ZERO auto-submit. Only a human may submit on WorldQuant BRAIN. Verify every requ
 Rules:
 - Absent inapplicable Power Pool checks never lock a `REGULAR`-only candidate.
 - Missing or outdated correlation evidence (e.g. from an earlier expression revision) blocks readiness until freshly verified.
-- When every applicable item is `PASS` with dated evidence, mark `"ready for human decision"` and STOP. Only a human submits outside ACE Lab.
+- Require dated PASS evidence on every check. Bot Auto-Submit OFF (default, ZERO_AUTO_SUBMIT): stage, prepare review and wait for human approval. When ON, complete ace_lab_hub_propose_stage → ace_lab_hub_propose_review → ace_lab_hub_propose_dispatch with sealed hashes, fresh official PASS checks only and within daily_submit_cap. Never submit or confirm directly.

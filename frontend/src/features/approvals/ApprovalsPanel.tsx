@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { patch, post, RequestError, useAction, useEvents, useResource } from "../../lib/api";
-import { rows as records, studioFetch, type Row } from "../../lib/studioApi";
+import { studioFetch } from "../../lib/studioApi";
+import { batchSelection, selectionLabel, submissionStatus } from "../../lib/submission";
 import type {
   AutoApproveLogEntry, AutoApprovePolicy, AutoApprovePreset, AutoApproveRules, AutoApproveState, AutoApproveSweepResult,
-  BridgeFeedback, PendingWriteReceipt, PendingWrite, Permission,
+  BridgeFeedback, PendingWriteReceipt, PendingWrite, Permission, SubmissionBatch,
 } from "../../lib/types";
 
 type Props = { feedback: (value?: BridgeFeedback) => void; pid: string; rows: PendingWrite[]; refresh: () => void; revision: number };
@@ -11,7 +12,29 @@ type Props = { feedback: (value?: BridgeFeedback) => void; pid: string; rows: Pe
 const rules = [
   ["local_writes", "Local Writes"], ["zero_spend_quant", "0-Spend Quant & Prep"], ["paid_simulations", "Paid BRAIN Sims"],
 ] as const;
-type PolicyPatch = Partial<Omit<AutoApprovePolicy, "rules" | "updated_at">> & { rules?: Partial<AutoApproveRules> };
+type PolicyPatch = Partial<Pick<AutoApprovePolicy, "enabled" | "preset" | "allow_bot_submit" | "daily_submit_cap"
+  | "max_sims_per_approval" | "max_daily_auto_sims">> & { rules?: Partial<AutoApproveRules> };
+
+type CapDraft = string | null | undefined;
+
+function LocalCap({ label, saved, draft, change, disabled }: {
+  label: string; saved: number | null; draft: CapDraft; change: (next: CapDraft) => void; disabled: boolean;
+}) {
+  const value = draft === undefined ? saved : draft;
+  return <div className="stack" style={{ gap: 4, flex: "1 1 100px", minWidth: 0 }}>
+    <label style={{ flex: "none" }}>{label}
+      {value === null ? <small>Unlimited (local)</small> :
+        <input type="number" required min={0} step={1} disabled={disabled} value={value}
+          onChange={e => change(e.target.value === String(saved) ? undefined : e.target.value)} />}
+    </label>
+    <label className="row" style={{ flex: "none" }}>
+      <input type="checkbox" style={{ width: "auto" }} aria-label={label + " unlimited"} checked={value === null} disabled={disabled}
+        onChange={e => change(e.target.checked ? (saved === null ? undefined : null)
+          : saved === null ? "0" : undefined)} />
+      Unlimited
+    </label>
+  </div>;
+}
 
 function AutoApproveLog({ entries }: { entries: AutoApproveLogEntry[] }) {
   return <details className="auto-approve-log">
@@ -34,11 +57,13 @@ function AutoApproveLog({ entries }: { entries: AutoApproveLogEntry[] }) {
 
 export function ApprovalsPanel({ pid, rows, refresh, revision, feedback }: Props) {
   const [filter, setFilter] = useState("all");
-  const [reviewing, setReviewing] = useState<string>();
+  const [reviewing, setReviewing] = useState<{ id: string; alphas: string }>();
   const { run, busy, error } = useAction();
   const killSwitch = useAction();
-  const [perApproval, setPerApproval] = useState<string>();
-  const [daily, setDaily] = useState<string>();
+  const [perApproval, setPerApproval] = useState<CapDraft>();
+  const [daily, setDaily] = useState<CapDraft>();
+  const [submitCap, setSubmitCap] = useState<string>();
+  const validCap = submitCap !== undefined && /^\d+$/.test(submitCap) && Number.isSafeInteger(Number(submitCap));
   const [summary, setSummary] = useState("");
   const path = `/projects/${encodeURIComponent(pid)}/auto-approve`;
   const autoApprove = useResource<AutoApproveState>(path, revision);
@@ -55,6 +80,7 @@ export function ApprovalsPanel({ pid, rows, refresh, revision, feedback }: Props
       await patch<AutoApproveState>(path, changes);
       if (changes.max_sims_per_approval !== undefined) setPerApproval(undefined);
       if (changes.max_daily_auto_sims !== undefined) setDaily(undefined);
+      if (changes.daily_submit_cap !== undefined) setSubmitCap(undefined);
       refresh();
     });
   }
@@ -103,31 +129,53 @@ export function ApprovalsPanel({ pid, rows, refresh, revision, feedback }: Props
           {label}
         </label>)}
       </div>
-      <label className="row auto-approve-locked">
-        <input type="checkbox" disabled checked={false} />
-        <span>Final BRAIN Submit · <b>ALWAYS MANUAL (ZERO_AUTO_SUBMIT)</b></span>
-      </label>
+      <div className="stack auto-approve-submit">
+        <label className="row">
+          <input type="checkbox" checked={policy.allow_bot_submit ?? false}
+            disabled={saving || policy.bot_submit_global_locked || (!policy.allow_bot_submit && submitCap !== undefined)}
+            onChange={e => updatePolicy({ allow_bot_submit: e.target.checked })} />
+          Allow Bot Auto-Submit
+        </label>
+        <b role="status">{submissionStatus(policy)}</b>
+        {policy.bot_submit_global_locked ? <span>Global policy blocks bot submissions and disables this switch.</span>
+          : policy.bot_submit_global_enabled && <span>Global opt-in applies even when this project switch is off.</span>}
+        <span>With Auto-Approve active, the bot can submit to BRAIN without further confirmation.
+          Only alphas with fresh official all-PASS checks qualify. The daily cap applies and the kill switch aborts bot dispatch.</span>
+        <form className="row wrap" onSubmit={e => {
+          e.preventDefault();
+          if (!saving && validCap) updatePolicy({ daily_submit_cap: Number(submitCap) });
+        }}>
+          <label className="grow">Daily submit cap
+            <input type="number" required min={0} step={1} max={Number.MAX_SAFE_INTEGER} disabled={saving}
+              value={submitCap ?? policy.daily_submit_cap ?? ""} placeholder="Batch cap applies"
+              aria-invalid={submitCap !== undefined && !validCap}
+              onChange={e => setSubmitCap(e.target.value === String(policy.daily_submit_cap) ? undefined : e.target.value)} />
+          </label>
+          {submitCap !== undefined && <button disabled={saving || !validCap}>Save submit cap</button>}
+        </form>
+        {submitCap !== undefined && !validCap
+          ? <span role="alert">Enter a whole number from 0 to {Number.MAX_SAFE_INTEGER}.</span>
+          : <span>0 blocks all submissions through the Hub. Save changes before opting in.</span>}
+      </div>
       <div className="auto-approve-meter">
         <form className="row wrap" onSubmit={e => {
           e.preventDefault();
           if (saving || (perApproval === undefined && daily === undefined)) return;
           updatePolicy({
-            ...(perApproval !== undefined && { max_sims_per_approval: Number(perApproval) }),
-            ...(daily !== undefined && { max_daily_auto_sims: Number(daily) }),
+            ...(perApproval !== undefined && { max_sims_per_approval: perApproval === null ? null : Number(perApproval) }),
+            ...(daily !== undefined && { max_daily_auto_sims: daily === null ? null : Number(daily) }),
           });
         }}>
-          <label>Max/Approval
-            <input type="number" required min={0} max={500} disabled={saving} value={perApproval ?? policy.max_sims_per_approval}
-              onChange={e => setPerApproval(e.target.value === String(policy.max_sims_per_approval) ? undefined : e.target.value)} />
-          </label>
-          <label>Daily Cap
-            <input type="number" required min={0} max={5000} disabled={saving} value={daily ?? policy.max_daily_auto_sims}
-              onChange={e => setDaily(e.target.value === String(policy.max_daily_auto_sims) ? undefined : e.target.value)} />
-          </label>
+          <LocalCap label="Max/Approval" saved={policy.max_sims_per_approval} draft={perApproval}
+            change={setPerApproval} disabled={saving} />
+          <LocalCap label="Daily Cap" saved={policy.max_daily_auto_sims} draft={daily}
+            change={setDaily} disabled={saving} />
           {(perApproval !== undefined || daily !== undefined) && <button disabled={saving}>Save Caps</button>}
         </form>
-        <span>Today: {usage.auto_sims_used} / {policy.max_daily_auto_sims} sims · {usage.auto_approved_count} auto-approved</span>
-        <progress aria-label="Daily auto-approved simulations" value={usage.auto_sims_used} max={policy.max_daily_auto_sims || 1} />
+        <span>Today (UTC) · {usage.auto_sims_used}{policy.max_daily_auto_sims !== null && ` / ${policy.max_daily_auto_sims}`} sims · {usage.auto_approved_count} auto-approved</span>
+        {policy.max_daily_auto_sims !== null && policy.max_daily_auto_sims > 0 &&
+          <progress aria-label="Daily auto-approved simulations" value={usage.auto_sims_used} max={policy.max_daily_auto_sims} />}
+        <small>BRAIN quota/rate limits apply. Credentials, security, scope changes, external costs and destructive actions require human approval.</small>
       </div>
       {pendingCount > 0 && policy.enabled && !policy.kill_switch &&
         <button disabled={saving} onClick={sweep}>Sweep Pending ({pendingCount})</button>}
@@ -149,18 +197,18 @@ export function ApprovalsPanel({ pid, rows, refresh, revision, feedback }: Props
       const isMaster = row.kind === "master_proposal" || row.kind === "super_proposal";
       const submission = row.kind === "submission_proposal";
       const final = submission && parsed.action === "dispatch_review_batch" && row.status === "pending";
-      const confirming = final && reviewing === row.id;
+      const confirming = final && reviewing?.id === row.id;
       const summary = {
         Action: parsed.action, Alphas: params.alpha_id ?? params.alpha_ids ?? params.selected_alpha_ids,
         Track: params.track, Region: params.region, Batch: params.batch_id, "Batch hash": params.batch_hash,
         "Pool hash": params.pool_hash, Rationale: params.rationale ?? params.idea_rationale,
-        "Daily cap": params.daily_cap, Priority: params.priority_order,
+        "Daily cap": params.daily_submit_cap ?? params.daily_cap, Priority: params.priority_order,
         Classification: parsed.action === "classify_and_stage" ? (params.live_classify === false ? "Local" : "Live") : undefined,
       };
       return <section className="panel stack" key={row.id}>
-      {final && <strong className="submission-warn">FINAL BRAIN SUBMISSION · HUMAN APPROVAL</strong>}
+      {final && <strong className="submission-warn">FINAL BRAIN SUBMISSION · {submissionStatus(policy)}</strong>}
       <div className="row wrap"><b className="grow">{row.title}</b>
-        {isMaster && <span className="badge">{row.kind === "super_proposal" ? "SuperAlpha · ZERO auto-submit" : "Master Regular · ZERO auto-submit"}</span>}
+        {isMaster && <span className="badge">{row.kind === "super_proposal" ? "SuperAlpha" : "Master Regular"}</span>}
         <span className="badge">{row.status}</span>
         {row.status === "approved" && recentLog.some(entry => entry.pending_id === row.id && entry.decision === "approved") &&
           <span className="badge pass">AUTO-APPROVED</span>}
@@ -194,22 +242,22 @@ export function ApprovalsPanel({ pid, rows, refresh, revision, feedback }: Props
           {typeof rec.review_ref === "string" && <span>Ref: <code>{rec.review_ref.slice(0, 12)}</code></span>}
         </div>;
       })()}
-      {confirming && <p className="warn">The sealed batch matches this proposal. Final dispatch sends these alphas to BRAIN and cannot be undone here.</p>}
+      {confirming && <p className="warn">Sealed batch · {reviewing.alphas}. Final dispatch sends these alphas to BRAIN and cannot be undone here.</p>}
       <div className="row wrap">{(confirming ? ["Approve"] : row.status === "pending" ? ["Approve", "Reject"] : row.status === "approved" && !submission ? ["Undo"] : [])
         .map(action => <button key={action} disabled={busy} className={action === "Approve" ? (final ? "submission-warn" : "primary") : ""}
           onClick={() => run(async () => {
             setReviewing(undefined);
             if (final && action === "Approve" && !confirming) {
               // Agent-provided labels must match the actual sealed batch before confirmation.
-              const batch = await studioFetch<Row>("submission-hub/review/" + encodeURIComponent(String(params.batch_id)));
+              const batch = await studioFetch<SubmissionBatch>("submission-hub/review/" + encodeURIComponent(String(params.batch_id)));
               const ids = params.alpha_ids;
-              const selection = records(batch.selection);
+              const selection = batchSelection(batch);
               if (batch.id !== params.batch_id || batch.status !== "SEALED" ||
                   batch.batch_hash !== params.batch_hash || batch.pool_hash !== params.pool_hash ||
                   !Array.isArray(ids) || !ids.length || ids.length !== selection.length ||
-                  !ids.every(id => selection.some(item => item.track === params.track && item.alpha_id === id)))
+                  !selection.every((item, i) => item.alpha_id === ids[i] && (!batch.selection?.length || item.track === params.track)))
                 throw new Error("This proposal does not match a sealed batch. Request a fresh preview.");
-              setReviewing(row.id);
+              setReviewing({ id: row.id, alphas: selectionLabel(selection) });
               return;
             }
             try {

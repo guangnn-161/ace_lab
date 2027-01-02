@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 import httpx
 from fastapi import APIRouter, FastAPI, HTTPException, Request
@@ -11,6 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from ..config import Settings
+from .alpha_store import LEGACY_OWNER, AlphaStore
 from .brain import BrainClient, SessionExpired
 from .catalog import CatalogService
 from .db import QuantDB
@@ -57,9 +60,10 @@ class _SyncASGITransport(httpx.BaseTransport):
 
         try:
             asyncio.get_running_loop()
-            status, headers, body = self._pool.submit(asyncio.run, _send()).result()
         except RuntimeError:
             status, headers, body = asyncio.run(_send())
+        else:
+            status, headers, body = self._pool.submit(copy_context().run, asyncio.run, _send()).result()
         return httpx.Response(status_code=status, headers=headers, content=body, request=request)
 
     def close(self) -> None:
@@ -67,8 +71,10 @@ class _SyncASGITransport(httpx.BaseTransport):
 
 
 class QuantEngine:
-    def __init__(self, settings: Settings, *, brain_transport: httpx.BaseTransport | None = None):
+    def __init__(self, settings: Settings, *, brain_transport: httpx.BaseTransport | None = None,
+                 telegram_status: Callable[[], bool | dict] | None = None):
         self.settings = settings
+        self.telegram_status = telegram_status
         self.db = QuantDB(settings.home / "data" / "quant.db")
         self.jobs = JobRunner(self.db)
         self.catalog = CatalogService(self.db, None)
@@ -140,13 +146,16 @@ class QuantEngine:
 
         @r.get("/meta/capabilities")
         def capabilities():
+            telegram = self.telegram_status() if self.telegram_status else False
+            if isinstance(telegram, dict):
+                telegram = telegram.get("effective_enabled", False)
             return {
                 "memetic_enabled": False,
                 "evolution_live_enabled": True,
                 "adaptive_search_enabled": True,
                 "campaign_live_enabled": True,
                 "campaign_admission_enabled": True,
-                "telegram_enabled": False,
+                "telegram_enabled": bool(telegram),
                 "campaign_service_configured": True,
                 "active_jobs": sum(
                     1 for j in self.jobs.list(100)
@@ -331,9 +340,23 @@ class QuantEngine:
         def analytics_pnl(alpha_id: str, refresh: bool = False):
             return self.sim.alpha_pnl(alpha_id, refresh=refresh, owner=self._owner())
 
+        @r.get("/analytics/alphas")
+        def analytics_alphas(
+            status: str = "", alpha_type: str = "", region: str = "", universe: str = "",
+            delay: int | None = None, dataset: str = "", field: str = "", theme: str = "",
+            freshness: str = "", check_result: str = "", search: str = "",
+            sort_by: str = "updated_at", sort_dir: str = "desc", limit: int = 50, offset: int = 0,
+            legacy: bool = False,
+        ):
+            return AlphaStore(self.db).query(
+                LEGACY_OWNER if legacy else self._owner() or "", status=status, alpha_type=alpha_type,
+                region=region, universe=universe, delay=delay, dataset=dataset, field=field, theme=theme,
+                freshness=freshness, check_result=check_result, search=search, sort_by=sort_by,
+                sort_dir=sort_dir, limit=limit, offset=offset)
+
         @r.get("/analytics/alpha/{alpha_id}/dossier")
-        def analytics_dossier(alpha_id: str):
-            return self.rankings.alpha_dossier(alpha_id, owner=self._owner())
+        def analytics_dossier(alpha_id: str, legacy: bool = False):
+            return self.rankings.alpha_dossier(alpha_id, owner=LEGACY_OWNER if legacy else self._owner() or "")
 
         @r.patch("/analytics/alpha/{alpha_id}/properties")
         @r.post("/analytics/alpha/{alpha_id}/properties")
@@ -410,6 +433,14 @@ class QuantEngine:
         @r.post("/my-alphas/sync")
         def my_alphas_sync():
             return {"job_id": self.jobs.submit("my-alphas-sync", lambda p, c: self.sim.sync_submitted_alphas(progress=p, should_cancel=c))}
+
+        @r.post("/my-alphas/sync-incremental")
+        def my_alphas_incremental():
+            owner = self._owner()
+            if not owner:
+                raise SessionExpired("BRAIN session required")
+            return {"job_id": self.jobs.submit("alpha-incremental", lambda p, c: self.sim.sync_incremental(
+                progress=p, should_cancel=c, expected_owner=owner))}
 
         @r.post("/my-alphas/sync-unsubmitted")
         async def my_alphas_sync_unsub(request: Request):

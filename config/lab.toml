@@ -5,3 +5,13 @@ watch_tick_seconds = 0
 acp_timeout = 600
 sim_batch_size = 10
 sim_concurrency = 10
+telegram_enabled = false
+
+# Bot dispatch is off by default. A human can opt in per project without restarting.
+# Global true OR project allow_bot_submit requires Auto-Approve on, kill switch off,
+# writable project scope, fresh official PASS checks and available daily quota.
+# ACE_LAB_BOT_SUBMIT_ENABLED=false or 0 locks all projects, even opted-in ones.
+bot_submit_enabled = false
+telegram_expiry_warning_seconds = 900
+telegram_poll_seconds = 60.0
+telegram_max_retries = 5

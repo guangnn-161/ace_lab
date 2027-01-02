@@ -311,9 +311,13 @@ def test_detailed_batch_normalizes_chunks_and_counts(engine):
         ["   "] + [f"  x{i} " for i in range(11)], {}, batch_size=20,
         on_item=lambda item, done, total: calls.append((item["expression"], done, total)),
     )
-    assert len(fake.posts[0]) == 10 and fake.posts[1]["regular"] == "x10"
+    # Different chunks can post and finish in either order.
+    batch, single = sorted(fake.posts, key=lambda post: isinstance(post, dict))
+    assert [item["regular"] for item in batch] == [f"x{i}" for i in range(10)]
+    assert single["regular"] == "x10"
     assert len(result) == 11 and all(item["ok"] for item in result)
-    assert calls == [(f"x{i}", i + 1, 11) for i in range(11)]
+    assert {item["expression"] for item in result} == {f"x{i}" for i in range(11)}
+    assert calls == [(item["expression"], i, 11) for i, item in enumerate(result, 1)]
 
 
 @pytest.mark.parametrize("missing", ["MISSING_LOCATION", "MISSING_CHILD"])
@@ -362,7 +366,9 @@ def test_wait_for_job_then_resume_once(mission, action):
     current, = state.missions.list_missions(pid)
     assert current["active_run_id"] == "mr_a" and current["cycle"] == 1 and turns.empty()
     assert current["orchestrator_log"][-1]["event"] == "waiting_for_sim_job"
-    job = _completion("different-project")
+    state.missions.on_job_completed(_completion("different-project"))
+    assert turns.empty()
+    job = _completion(pid)
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(state.missions.on_job_completed, [job, job]))
     thread, prompt = turns.get(timeout=3)
@@ -485,3 +491,28 @@ def test_resume_after_partial_round_uses_remaining_budget(engine):
     assert {r["trial_key"] for r in rows} == {"r1", "r2"}
     assert len({r["candidate_id"] for r in rows}) == 2
     assert len(mr.list_candidates(rid, state="STAGED")["items"]) == 1
+
+
+def test_unlimited_resume_and_trial_dedup(engine):
+    quant, mr, fake = engine
+    rid = _stage(mr, ["close"], send_cap=None)
+    assert mr.get_run(rid)["send_cap"] is None
+    with quant.db.connect() as db:
+        db.execute("UPDATE mr_runs SET send_used=send_cap WHERE id=?", (rid,))
+    used = mr.get_run(rid)["send_used"]
+    result = _wait(quant, mr.control("resume", rid, {}))
+    assert result["send_used"] == used + 1 and result["send_cap"] is None
+    mr.stage_candidates(rid, {"expressions": ["open", "returns"]})
+    assert _wait(quant, mr.control("resume", rid, {}))["send_used"] == used + 3
+    duplicate = _stage(mr, ["close"], send_cap=6001)
+    assert _wait(quant, mr.control("start", duplicate, {}))["count"] == 0
+    assert len(fake.alphas) == 3
+
+
+def test_strict_regular_caps(engine):
+    _, mr, _ = engine
+    for bad in (-1, True, False, 1.5, "5"):
+        with pytest.raises(ValueError, match="send_cap"):
+            mr.create_run("bad", {"send_cap": bad})
+    run = mr.create_run("zero", {"send_cap": 0, "policy": {"unlimited_round_size": 100}})
+    assert run["send_cap"] == 0

@@ -1,9 +1,9 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, shell, WebContentsView } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, screen, shell, WebContentsView } from "electron";
 import { join, resolve } from "node:path";
 import { isSafeExternalUrl } from "./external";
 import { registerAceFileProtocol } from "./protocol";
 import { DualSidecar, isTarget, url } from "./sidecar";
-import { partition, WebViewManager, type AgentControlMode } from "./webviews";
+import { clipViewport, partition, WebViewManager, type AgentControlMode, type Presentation } from "./webviews";
 import { WebViewRpcServer } from "./webview_rpc";
 
 protocol.registerSchemesAsPrivileged([{
@@ -20,6 +20,7 @@ function wireWindow(win: BrowserWindow) {
     const view = new WebContentsView({
       webPreferences: { partition, sandbox: true, contextIsolation: true, nodeIntegration: false },
     });
+    view.setVisible(false);
     win.contentView.addChildView(view);
     return {
       webContents: view.webContents,
@@ -56,10 +57,16 @@ function wireWindow(win: BrowserWindow) {
   handle("webview:findInPage", views.findInPage.bind(views));
   handle("webview:stopFindInPage", views.stopFindInPage.bind(views));
   handle("webview:toggleDevTools", views.toggleDevTools.bind(views));
-  handle("webview:bounds", views.bounds.bind(views));
+  // Content size and child bounds are already in DIP. Only host page zoom scales CSS pixels.
+  const viewportBounds = (rect: Electron.Rectangle) =>
+    clipViewport(rect, win.webContents.getZoomFactor(), win.getContentSize());
+  handle("webview:bounds", (req: Electron.Rectangle & { id: string }) =>
+    views.bounds({ id: req.id, ...viewportBounds(req) }));
+  handle("webview:present", (req: Presentation) =>
+    views.present({ id: req.id, generation: req.generation, ...viewportBounds(req) }));
   handle("webview:show", views.show.bind(views));
   handle("webview:hide", views.hide.bind(views));
-  handle("webview:hideAll", () => views.hideAll());
+  handle("webview:hideAll", (generation?: number) => views.hideAll(generation));
   handle("webview:close", views.close.bind(views));
   handle("webview:list", () => views.list());
   handle("webview:getAgentControl", () => rpc.getAgentControl());
@@ -80,7 +87,18 @@ function wireWindow(win: BrowserWindow) {
   win.webContents.on("did-start-navigation", event => {
     if (event.isMainFrame) views.hideAll();
   });
-  win.on("close", () => { for (const tab of views.list()) views.close(tab); });
+  const invalidate = () => {
+    if (!win.isDestroyed()) win.webContents.send("webview:event", { id: "", type: "viewport_changed" });
+  };
+  const changes = ["resize", "maximize", "unmaximize", "restore", "enter-full-screen", "leave-full-screen", "moved"] as const;
+  const windowEvents: NodeJS.EventEmitter = win;
+  for (const name of changes) windowEvents.on(name, invalidate);
+  screen.on("display-metrics-changed", invalidate);
+  win.on("close", () => {
+    screen.off("display-metrics-changed", invalidate);
+    for (const name of changes) windowEvents.off(name, invalidate);
+    for (const tab of views.list()) views.close(tab);
+  });
   return rpc;
 }
 

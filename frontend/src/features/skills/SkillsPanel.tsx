@@ -23,7 +23,6 @@ function Inspector({ id }: { id: string }) {
       <h2>Skill Inspector</h2>
       <span className="badge">v{skill.version}</span><span className="badge">{skill.category}</span>
       {skill.tags.map(tag => <span className="badge" key={tag}>#{tag}</span>)}
-      {skill.recommended_personas.map((p, i) => <span className="badge skill-persona" key={i}>{p}</span>)}
     </div>
     <div className="skill-tabs row wrap" role="tablist" aria-label="Skill documents">
       {tabs.map((label, i) => <button key={i} role="tab" id={uid + "-" + i}

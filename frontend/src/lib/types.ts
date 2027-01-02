@@ -69,7 +69,6 @@ export type PendingWriteReceipt = { pending_id: string } & (
 );
 export type BridgeFeedback = { pending_id: string; code: "bridge_policy_denied" } | PendingWriteReceipt;
 type Identity = { id: string; name: string; description: string };
-export type Persona = Identity & { access: "read" | "read_write" };
 export const skillCategories = [
   "research", "alpha-design", "data", "simulation", "search", "governance",
   "workbench", "orchestration", "journal",
@@ -77,7 +76,7 @@ export const skillCategories = [
 export type SkillCategory = typeof skillCategories[number];
 export type Skill = Identity & {
   category: SkillCategory; version: string; playbook_path: string;
-  tags: string[]; recommended_personas: string[]; references: string[];
+  tags: string[]; references: string[];
 };
 export type SkillReferenceInfo = { path: string; title: string; bytes: number };
 export type SkillDetail = Omit<Skill, "references"> & {
@@ -89,8 +88,8 @@ export type SkillSyncResult = { synced: string[] };
 export type SkillComponent = { path: string; content: string };
 export type Thread = {
   model_id?: string | null; effort?: EffortTier | null;
-  id: string; title: string; agent_id: string; persona_id: string | null; parent_thread_id: string | null;
-  access: Persona["access"]; status: "running" | "ready" | "stopped" | "error"; last_error: string | null;
+  id: string; title: string; agent_id: string; persona_id?: string | null; parent_thread_id: string | null;
+  access: "read" | "read_write"; status: "running" | "ready" | "stopped" | "error"; last_error: string | null;
 };
 export type Message = {
   id: number; role: "user" | "assistant" | "system" | "tool"; kind: string; content: string; created_at: string;
@@ -140,7 +139,7 @@ export type StudioContext = {
 };
 export type ExecutiveRunSummary = {
   run_id: string; state: string; strategy_id: string; revision: number;
-  track?: string; send_used: number; send_cap: number; preview_used?: number; preview_cap?: number;
+  track?: string; send_used: number; send_cap: number | null; preview_used?: number; preview_cap?: number | null;
   updated_at: number;
 };
 export type RankedAlphaVariant = {
@@ -157,11 +156,20 @@ export type RankedAlpha = RankedAlphaVariant & {
   single_dataset: boolean; atom_estimated: boolean;
   cluster_size: number; variants: RankedAlphaVariant[];
 };
+export type AlphaRecord = {
+  alpha_id: string; formula: string | null; selection: string | null; combo: string | null;
+  alpha_type: "REGULAR" | "SUPER"; status: "ACTIVE" | "SUBMITTED" | "UNSUBMITTED" | "UNKNOWN";
+  freshness: "official" | "cached" | "stale"; region: string | null; universe: string | null;
+  delay: number | null; sharpe: number | null; fitness: number | null; all_checks_pass: boolean;
+  n_pass: number; n_fail: number; n_error: number; n_pending: number; n_warning: number;
+};
+export type AlphaPage = { items: AlphaRecord[]; total: number; limit: number; offset: number };
+
 export type AlphaRankingsResponse = {
   available_regions?: string[];
   track: RankedAlpha["track"]; preset: string; presets: Record<string, RankedAlpha["scores"]>;
   track_counts: Record<string, number>; filtered_count: number; total_passing: number;
-  items: RankedAlpha[]; brain_calls: 0; zero_auto_submit: true;
+  items: RankedAlpha[]; brain_calls: 0; zero_auto_submit?: boolean;
 };
 export type ExecutiveTelemetry = {
   sim_totals: {
@@ -186,11 +194,11 @@ export type ExecutiveTelemetry = {
   tracks: Record<string, { staged: number; classified: number }>;
   master_regular: {
     total_runs: number; active_runs: number; attention_runs: number;
-    send_used: number; send_cap: number; runs: ExecutiveRunSummary[];
+    send_used: number; send_cap: number | null; runs: ExecutiveRunSummary[];
   };
   master_super: {
     total_runs: number; active_runs: number; attention_runs: number;
-    send_used: number; send_cap: number; total_pairs: number; usable_selections: number;
+    send_used: number; send_cap: number | null; total_pairs: number; usable_selections: number;
     runs: ExecutiveRunSummary[];
   };
 };
@@ -210,7 +218,7 @@ export type ProjectOverview = {
     total: number; running: number; error: number;
     recent: {
       id: string; title: string; agent_id: string; model_id?: string | null;
-      persona_id?: string | null; status: string; input_tokens: number; output_tokens: number; updated_at: string;
+      status: string; input_tokens: number; output_tokens: number; updated_at: string;
     }[];
   };
   engine: {
@@ -223,10 +231,23 @@ export type ProjectOverview = {
 };
 export type AutoApproveMode = "inherit" | "full_research" | "zero_spend" | "off";
 export type AutoApprovePreset = "full_research" | "zero_spend" | "custom";
+export type LocalBudgetDraft<T> = {
+  [K in keyof T]: K extends "send_cap" | "preview_cap" ? T[K] | null : T[K]
+} & { project_ref?: string };
 export type AutoApproveRules = { local_writes: boolean; zero_spend_quant: boolean; paid_simulations: boolean };
-export type AutoApprovePolicy = {
-  enabled: boolean; kill_switch: boolean; preset: AutoApprovePreset; rules: AutoApproveRules;
-  max_sims_per_approval: number; max_daily_auto_sims: number; updated_at: string;
+export type SubmissionPolicy = {
+  enabled: boolean; kill_switch: boolean; allow_bot_submit: boolean; daily_submit_cap: number | null;
+  bot_submit_effective_enabled: boolean; bot_submit_global_locked: boolean; bot_submit_global_enabled: boolean;
+  bot_submit_env_override: boolean | null;
+};
+export type SubmissionSelection = { alpha_id: string; track: string | null };
+export type SubmissionBatch = {
+  id: string; status: string; batch_hash: string; pool_hash: string; daily_submit_cap: number;
+  selection?: SubmissionSelection[]; selected_alpha_ids?: string[];
+};
+export type AutoApprovePolicy = SubmissionPolicy & {
+  preset: AutoApprovePreset; rules: AutoApproveRules;
+  max_sims_per_approval: number | null; max_daily_auto_sims: number | null; updated_at: string;
 };
 export type AutoApproveUsage = {
   date: string; auto_approved_count: number; auto_sims_used: number; by_category: Record<string, number>;
@@ -235,7 +256,7 @@ export type AutoApproveLogEntry = {
   at: string; pending_id: string | null; title: string; kind: string; action: string | null;
   category: string; decision: string; reason: string; estimated_sims: number; mission_id: string | null;
 };
-export type AutoApproveState = {
+export type AutoApproveState = SubmissionPolicy & {
   policy: AutoApprovePolicy; usage_today: AutoApproveUsage; recent_log: AutoApproveLogEntry[]; hard_blocked: string[];
 };
 export type AutoApproveSweepResult = {
@@ -270,17 +291,17 @@ export type MissionSummary = {
     instrument: string; region: string; delay: number; universe: string;
     neutralization: string; decay: number; truncation: number;
   };
-  datasets: string[]; fields: string[]; send_cap: number;
+  datasets: string[]; fields: string[]; send_cap: number | null;
   autonomy_mode: string; thread_id: string;
   auto_approve_mode?: AutoApproveMode;
-  auto_orchestrate: boolean; paused: boolean; cycle: number; max_cycles: number;
+  auto_orchestrate: boolean; paused: boolean; cycle: number; max_cycles: number | null;
   phase: string; orchestrator_log: OrchestratorLogEntry[];
   target_view: "master" | "super" | "portfolio";
   split_enabled: boolean; created_at: string; updated_at: string;
   status: "queued" | "running" | "waiting_approval" | "completed" | "stopped" | "error";
   thread: {
     id: string; title: string; status: string; agent_id?: string | null;
-    model_id?: string | null; effort?: string | null; persona_id?: string | null;
+    model_id?: string | null; effort?: string | null;
     access: string; last_error?: string | null; updated_at: string;
   };
   tool_calls_count: number; recent_tools: string[]; tokens_total: number;

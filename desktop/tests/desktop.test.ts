@@ -4,12 +4,13 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import fs from "node:fs/promises";
+import { PassThrough } from "node:stream";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { isSafeExternalUrl } from "../src/external";
 import { getMimeType, resolveAceFilePath } from "../src/protocol";
 import { DualSidecar, katyushaUrl, Sidecar, url } from "../src/sidecar";
-import { WebViewManager, type ViewEvent } from "../src/webviews";
+import { clipViewport, WebViewManager, type ViewEvent } from "../src/webviews";
 import { isBlockedOrigin, isSubmitRisk, sanitizeInspectScript, WebViewRpcServer } from "../src/webview_rpc";
 
 test("desktop icons and Windows taskbar integration are built", async () => {
@@ -72,13 +73,13 @@ test("an existing backend stays unowned across start and stop", async t => {
   assert.equal(probe.mock.callCount(), 3);
 });
 
-function harness() {
+function harness(createContents = () => new FakeContents()) {
   const views: FakeContents[] = [];
   const events: ViewEvent[] = [];
   const rectangles: Electron.Rectangle[] = [];
   const visible = new Set<FakeContents>();
   const manager = new WebViewManager(() => {
-    const webContents = new FakeContents();
+    const webContents = createContents();
     views.push(webContents);
     return {
       webContents,
@@ -90,11 +91,95 @@ function harness() {
   return { manager, views, visible, events, rectangles };
 }
 
+const viewport = { x: 201, y: 125, width: 701, height: 512 };
+
+test("hidden capture bounds never authorize show before measurement", async () => {
+  const { manager, visible, rectangles } = harness();
+  const id = "background";
+  await manager.open({ id, url: "https://example.org/" });
+  manager.show({ id });
+  assert.equal(visible.size, 0);
+  assert.equal(manager.list()[0].visible, false);
+  assert.deepEqual(rectangles, [{ x: 0, y: 0, width: 1280, height: 720 }]);
+});
+
+test("host zoom rounds outer edges once and clips to content DIP", () => {
+  const rect = { x: 13.3, y: 24.4, width: 100.5, height: 101.5 };
+  assert.deepEqual(clipViewport(rect, 1.25, [500, 400]), { x: 17, y: 31, width: 125, height: 126 });
+  assert.deepEqual(clipViewport({ ...rect, x: -2, y: -3 }, 1.5, [140, 148]),
+    { x: 0, y: 0, width: 140, height: 148 });
+  assert.equal(clipViewport(viewport, 1, [200, 500]).width, 0);
+  assert.equal(clipViewport(viewport, 1, [900, 125]).height, 0);
+  assert.equal(clipViewport({ ...rect, width: NaN }, 1, [900, 500]).width, 0);
+});
+
+test("atomic presentation rejects stale switches and modal or route races", async () => {
+  const { manager, visible, views, rectangles } = harness();
+  for (const id of ["a", "b"]) await manager.open({ id, url: "https://example.org/" });
+  const present = (id: string, generation: number) => manager.present({ id, generation, ...viewport });
+  present("a", 1);
+  assert.deepEqual(rectangles.at(-1), viewport);
+  manager.show({ id: "b" });
+  assert.deepEqual([...visible], [views[0]]);
+  present("b", 3);
+  present("a", 2);
+  present("a", 3);
+  manager.hideAll(2);
+  assert.deepEqual([...visible], [views[1]]);
+  manager.hideAll(5);
+  present("a", 4);
+  assert.equal(visible.size, 0);
+  for (let generation = 6; generation < 36; generation++) {
+    present(generation % 2 ? "b" : "a", generation);
+    assert.deepEqual([...visible], [views[generation % 2]]);
+  }
+  manager.hideAll();
+  assert.equal(visible.size, 0);
+  manager.close({ id: "b" });
+  present("b", 37);
+  assert.equal(visible.size, 0);
+});
+
+test("invalid and fully clipped presentations invalidate previous measurements", async () => {
+  const { manager, visible } = harness();
+  const id = "one";
+  await manager.open({ id, url: "https://example.org/" });
+  let generation = 0;
+  for (const rect of [{ width: 0 }, { height: -1 }, { x: NaN }, clipViewport(viewport, 1, [100, 200])]) {
+    manager.present({ id, ...viewport, generation: ++generation });
+    assert.equal(visible.size, 1);
+    manager.present({ id, ...viewport, ...rect, generation: ++generation });
+    manager.show({ id });
+    assert.equal(visible.size, 0);
+  }
+});
+
+test("closing a still-loading tab ignores late events and presentation", async () => {
+  let rejectLoad!: (reason: Error) => void;
+  const contents = new FakeContents();
+  contents.loadURL = () => new Promise<void>((_, reject) => { rejectLoad = reject; });
+  const { manager, visible, events } = harness(() => contents);
+  const id = "pending";
+  const loading = manager.open({ id, url: "https://example.org/" });
+  contents.emit("did-start-loading");
+  manager.present({ id, ...viewport, generation: 1 });
+  manager.close({ id });
+  contents.emit("did-stop-loading");
+  rejectLoad(new Error("aborted"));
+  await assert.rejects(loading, /aborted/);
+  manager.present({ id, ...viewport, generation: 2 });
+  assert.equal(contents.destroyed, true);
+  assert.equal(visible.size, 0);
+  assert.deepEqual(manager.list(), []);
+  assert.deepEqual(events, [{ id, type: "loading", value: true }]);
+});
+
 test("SC-006 • five live tabs keep their original document across switches", async () => {
   const { manager, views, visible } = harness();
   const urls = Array.from({ length: 5 }, (_, i) =>
     i % 2 ? "acefile://project/work/" + i + ".html" : "https://example.org/" + i);
   await Promise.all(urls.map((url, i) => manager.open({ id: String(i), url })));
+  urls.forEach((_, i) => manager.bounds({ id: String(i), ...viewport }));
   for (let round = 0; round < 5; round++) {
     for (let i = 0; i < urls.length; i++) {
       manager.show({ id: String(i) });
@@ -212,7 +297,7 @@ function supervisor(env: NodeJS.ProcessEnv = {}, failLab = false) {
   const launches: NodeJS.ProcessEnv[] = [];
   const argsLog: string[][] = [];
   const live = new Set<string>();
-  const children: EventEmitter[] = [];
+  const children: (EventEmitter & { stderr: PassThrough })[] = [];
   const killed: number[] = [];
   let now = 0;
   const runtime = {
@@ -228,7 +313,7 @@ function supervisor(env: NodeJS.ProcessEnv = {}, failLab = false) {
       assert.equal(childEnv.ACE_LAB_KATYUSHA_URL, undefined);
       assert.equal(childEnv.ACE_LAB_KATYUSHA_TOKEN, undefined);
       const pid = 100 + children.length;
-      const events = new EventEmitter();
+      const events = Object.assign(new EventEmitter(), { stderr: new PassThrough() });
       children.push(events);
       if (!failLab) live.add(url);
       return Object.assign(events, { pid, exitCode: null, signalCode: null, kill() {
@@ -291,13 +376,67 @@ test("existing Lab process stays unowned and is never stopped", async () => {
   assert.ok(h.live.has(url));
 });
 
-test("timed-out Lab startup cleans up child process cleanly", async () => {
+test("Lab startup allows 120 seconds by default and cleans up on timeout", async () => {
   const h = supervisor({}, true);
   const result = await h.pair.start();
   assert.ok(!result.ready && !result.katyusha.ready && result.error);
-  assert.equal(h.runtime.now(), 15000);
+  assert.equal(h.runtime.now(), 120_000);
   assert.deepEqual(h.killed, [100]);
   await h.pair.stop();
+});
+
+test("Lab startup reports an early exit with bounded, redacted stderr", async () => {
+  const h = supervisor({}, true);
+  const wait = h.runtime.wait;
+  h.runtime.wait = async ms => {
+    await wait(ms);
+    const child = h.children[0];
+    child.stderr.write("old line\n" + "progress\n".repeat(25) + "token=" + "x".repeat(3000));
+    child.stderr.write("HIDDEN\n");
+    child.stderr.write("Authoriz");
+    child.stderr.write("ation: Bearer HIDDEN\nCookie: HIDDEN\napi_key=HIDDEN\n");
+    child.stderr.write('{"password":"HIDDEN"}\nclient_secret=HIDDEN\naccess_token=HIDDEN\n');
+    child.stderr.write("https://example.invalid/auth?code=HIDDEN\n");
+    child.emit("exit", 7);
+    child.stderr.end("sqlite3.OperationalError: disk full");
+    child.emit("close", 7);
+    // An in-flight wait must not delay exit reporting.
+    await new Promise<void>(() => {});
+  };
+  const status = await h.pair.start();
+  assert.equal(status.ready, false);
+  assert.equal(status.pid, null);
+  assert.equal(h.runtime.now(), 250);
+  assert.deepEqual(h.killed, []);
+  assert.match(status.error!, /exited.*7/i);
+  assert.match(status.error!, /disk full/);
+  assert.doesNotMatch(status.error!, /HIDDEN|old line/);
+  assert.ok(status.error!.split("\n").length <= 21);
+  assert.ok(status.error!.length < 2200);
+});
+
+test("Lab startup honors a short timeout and includes sanitized stderr", async () => {
+  const h = supervisor({ ACE_LAB_STARTUP_TIMEOUT_MS: "1250" }, true);
+  const wait = h.runtime.wait;
+  h.runtime.wait = async ms => {
+    if (!h.runtime.now()) h.children[0].stderr.write("Backing up database\nBearer HIDDEN");
+    await wait(ms);
+  };
+  const status = await h.pair.start();
+  assert.equal(h.runtime.now(), 1250);
+  assert.deepEqual(h.killed, [100]);
+  assert.match(status.error!, /health check timed out/);
+  assert.match(status.error!, /Backing up database/);
+  assert.doesNotMatch(status.error!, /HIDDEN/);
+});
+
+test("Lab startup clamps positive integers and ignores invalid timeouts", async () => {
+  for (const [value, expected] of [["1", 1000], ["900000", 600_000], ["0", 120_000],
+    ["1.5", 120_000], ["Infinity", 120_000], ["invalid", 120_000]] as const) {
+    const h = supervisor({ ACE_LAB_STARTUP_TIMEOUT_MS: value }, true);
+    await h.pair.start();
+    assert.equal(h.runtime.now(), expected, value);
+  }
 });
 
 test("quit invalidates pending probes", async () => {
@@ -338,6 +477,8 @@ test("pinned Studio stays on its origin across navigation and redirects", async 
   manager.goForward({ id });
   assert.deepEqual(views[0].calls, []);
   await manager.open({ id: "other", url: "https://example.org/" });
+  manager.bounds({ id, ...viewport });
+  manager.bounds({ id: "other", ...viewport });
   for (let i = 0; i < 10; i++) {
     manager.show({ id });
     manager.hideAll();
@@ -379,8 +520,8 @@ test("RPC requires bearer auth, validates URLs and respects control modes", asyn
   }
   const { id } = await call("/open", { url, activate: true });
   await call("/open", { url: "https://example.org", activate: false });
-  assert.deepEqual(events[0], { id, type: "new_tab", value: url });
-  assert.equal((await call("/tabs")).tabs.find((tab: {visible: boolean}) => tab.visible).id, id);
+  assert.deepEqual(events, [{ id, type: "new_tab", value: url }]);
+  assert.ok((await call("/tabs")).tabs.every((tab: {visible: boolean}) => !tab.visible));
   await call("/act", { action: "eval" }, 400);
   for (const mode of ["read_only", "locked"] as const) {
     server.setAgentControl(mode);
@@ -485,10 +626,12 @@ test("RPC blocks auth and payment origins, BRAIN submission ancestors and Enter 
 });
 
 test("RPC acts on the visible tab, clamps scroll and reports only successful activity", async t => {
-  const { call, views, events, server } = await rpcHarness(t);
+  const { call, views, events, server, manager } = await rpcHarness(t);
   const url = "https://example.org/";
   await call("/open", { url, activate: false });
   const { id } = await call("/open", { url, activate: true });
+  manager.bounds({ id, ...viewport });
+  manager.show({ id });
   const input = new Input("text", "", { id: "target" });
   const select = new Select("select-one", "", { id: "choices" });
   const dom = page(url, [input, select]);
@@ -514,8 +657,8 @@ test("RPC acts on the visible tab, clamps scroll and reports only successful act
   assert.deepEqual(events.at(-1), { id, type: "agent_activity", value: last });
 });
 
-test("RPC screenshot writes a PNG and prunes only the oldest PNGs beyond 30", async t => {
-  const { call } = await rpcHarness(t);
+test("RPC screenshot captures a hidden tab and prunes only the oldest PNGs beyond 30", async t => {
+  const { call, visible, rectangles } = await rpcHarness(t);
   const url = "https://example.org/";
   await call("/open", { url });
   const dir = join(__dirname, "state", "webview_shots");
@@ -527,6 +670,8 @@ test("RPC screenshot writes a PNG and prunes only the oldest PNGs beyond 30", as
   t.mock.method(fs, "stat", async (path: string) => ({ mtimeMs: parseInt(path.slice(dir.length + 1)) }));
   t.mock.method(fs, "unlink", async (path: string) => { removed.push(path); });
   const shot = await call("/screenshot", {});
+  assert.equal(visible.size, 0);
+  assert.deepEqual(rectangles, [{ x: 0, y: 0, width: 1280, height: 720 }]);
   assert.equal(shot.width, 800);
   assert.equal(shot.height, 600);
   assert.equal(shot.url, url);

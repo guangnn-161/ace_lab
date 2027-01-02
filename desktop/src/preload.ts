@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { DualStatus, RestartTarget } from "./sidecar";
-import type { AgentControlMode, AgentControlState, ViewEvent, WebViewTabInfo } from "./webviews";
+import type { AgentControlMode, AgentControlState, Presentation, ViewEvent, WebViewTabInfo } from "./webviews";
 
 type Target = { id: string };
 type Navigate = Target & { url: string };
@@ -25,9 +25,10 @@ const api = {
     stopFindInPage: (req: Target) => invoke("webview:stopFindInPage", req),
     toggleDevTools: (req: Target) => invoke("webview:toggleDevTools", req),
     bounds: (req: Target & Electron.Rectangle) => invoke("webview:bounds", req),
+    present: (req: Presentation) => invoke("webview:present", req),
     show: (req: Target) => invoke("webview:show", req),
     hide: (req: Target) => invoke("webview:hide", req),
-    hideAll: () => invoke("webview:hideAll"),
+    hideAll: (generation?: number) => invoke("webview:hideAll", generation),
     close: (req: Target) => invoke("webview:close", req),
     list: () => invoke<WebViewTabInfo[]>("webview:list"),
     getAgentControl: () => invoke<AgentControlState>("webview:getAgentControl"),

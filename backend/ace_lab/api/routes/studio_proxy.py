@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ...bridge.studio_context import StudioContext, StudioContextService, studio_tokens
 from ...db.repository import new_id
+from ...governance.auto_approve import submission_scope
 
 router = APIRouter()
 _CONTEXT = "/api/v1/projects/{project_id}/studio-context"
@@ -92,9 +93,10 @@ async def proxy(request: Request, path: str):
         return _error(403, "zero_auto_submit", "Alpha submission is unavailable through Studio.")
 
     state = request.app.state
+    project_id = None
     if (
         canonical in ("master-regular", "master-super")
-        or canonical.startswith(("master-regular/", "master-super/"))
+        or canonical.startswith(("master-regular/", "master-super/", "analytics/", "submission-hub/"))
     ):
         project_id = request.headers.get("x-ace-lab-project-id")
         if project_id and not state.repo.get("projects", project_id):
@@ -124,6 +126,8 @@ async def proxy(request: Request, path: str):
     url = url.copy_with(query=request.scope["query_string"] or None)
     try:
         async with AsyncExitStack() as stack:
+            if project_id:
+                stack.enter_context(submission_scope(state.auto_approve, project_id))
             client = await stack.enter_async_context(
                 httpx.AsyncClient(
                     timeout=30,

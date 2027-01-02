@@ -9,7 +9,16 @@ _MASK = "[REDACTED]"
 _CREDENTIAL = re.compile(
     r"(?i)\bbearer\s+[^\s,;\"']+|(?<![A-Za-z0-9])(?:sk-|AIza|ghp_|xox[a-z]*-)[\w.-]+"
 )
-_KEY = r"(?:[\w.-]+[_-])?(?:password|passwd|token|secret|api[_-]?key|authorization)"
+_TELEGRAM = re.compile(r"(?i)(?:https?://)?api\.telegram\.org/bot[^/\s]+|\b[0-9]{6,}:[a-z0-9_-]{25,}")
+_VERIFICATION = re.compile(
+    r"(?i)https?://\S*(?:withpersona\.com|worldquantbrain\.com/authentication/)\S*"
+    r"|\binq_[a-z0-9]+"
+)
+_COOKIE_HEADER = re.compile(r"(?i)\b(?:set-)?cookie[ \t]*:[^\r\n]*")
+_KEY = (
+    r"(?:[\w.-]+[_-])?(?:password|passwd|token|secret|api[_-]?key|authorization"
+    r"|cookie|ticket(?:_id)?|auth_id|sessionid|sid|chat_id)"
+)
 _SECRET_KEY = re.compile(_KEY, re.IGNORECASE)
 _ASSIGNMENT = re.compile(
     rf"""(?i)(\b{_KEY}["']?\s*[:=]\s*)"""
@@ -18,9 +27,13 @@ _ASSIGNMENT = re.compile(
 
 
 def redact_text(text: str, token: str | None = None) -> str:
+    text = _COOKIE_HEADER.sub(_MASK, text)
+    text = _VERIFICATION.sub(_MASK, text)
+    text = _TELEGRAM.sub(_MASK, text)
+    text = re.sub(r"(?i)\bt=[^\s,;&]+", "t=" + _MASK, text)
     if token:
         text = text.replace(token, _MASK)
-    for name in ("ACE_LAB_KATYUSHA_TOKEN", "ACE_LAB_WEBVIEW_RPC_TOKEN"):
+    for name in ("ACE_LAB_KATYUSHA_TOKEN", "ACE_LAB_WEBVIEW_RPC_TOKEN", "ACE_LAB_TELEGRAM_BOT_TOKEN"):
         active = os.getenv(name, "")
         if len(active) >= 6:
             text = text.replace(active, _MASK)

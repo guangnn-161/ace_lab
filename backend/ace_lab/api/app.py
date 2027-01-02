@@ -31,6 +31,7 @@ from ..governance.auto_approve import AutoApproveService
 from ..governance.gates import GateService
 from ..governance.pending import PendingWriteService
 from ..governance.permissions import PermissionService
+from ..notifications import TelegramNotifier
 from ..orchestrator.missions import MissionService
 from ..orchestrator.models import ModelCatalogService
 from ..orchestrator.personas import PersonaService
@@ -79,6 +80,7 @@ async def _lifespan(app: FastAPI):
     if app.state.settings.watch_tick_seconds > 0 and hasattr(app.state, "watches"):
         task = asyncio.create_task(_watch_loop(app))
     quant = getattr(app.state, "quant", None)
+    app.state.telegram.start()
     if quant is not None and not os.getenv("PYTEST_CURRENT_TEST"):
 
         async def _warm() -> None:
@@ -99,6 +101,7 @@ async def _lifespan(app: FastAPI):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+        await asyncio.to_thread(app.state.telegram.stop)
         if quant is not None:
             quant.close()
 
@@ -173,6 +176,8 @@ def build_services(settings: Settings, *, relay: bool = False, transport=None) -
     state.auto_approve = AutoApproveService(
         state.repo, state.workspace, state.events, quant=state.quant
     )
+    if state.quant is not None:
+        state.quant.db.auto_approve = state.auto_approve
     state.pending = PendingWriteService(
         state.workspace,
         state.events,
@@ -189,16 +194,25 @@ def build_services(settings: Settings, *, relay: bool = False, transport=None) -
         state.events,
         state.permissions.evaluator,
         skills=state.skills,
+        auto_approve=state.auto_approve,
     )
     state.splits = SplitOrchestrator(state.supervisor)
     state.missions = MissionService(
         state.repo, state.workspace, state.supervisor, state.events, receipt=state.pending.receipt
     )
     state.pending.on_resolved = state.missions.on_pending_resolved
+    state.telegram = TelegramNotifier(settings, state.repo, state.quant.brain if state.quant else None)
     if state.quant is not None:
+        state.quant.telegram_status = state.telegram.status_summary
+        state.quant.brain.auth_event_hook = state.telegram.on_auth_event
+
         def publish_job(job: dict) -> None:
             fields = ("id", "kind", "status", "done", "total", "percent")
             state.events.publish_sync("job.updated", {key: job[key] for key in fields})
+            try:
+                state.telegram.on_job_updated(job)
+            except Exception:  # noqa: BLE001 - isolate observers from jobs and missions
+                logging.getLogger(__name__).warning("Job notification failed")
             if str(job.get("status") or "").upper() in {"COMPLETED", "FAILED", "CANCELLED"}:
                 try:
                     state.missions.on_job_completed(job, auto_approve=state.auto_approve)

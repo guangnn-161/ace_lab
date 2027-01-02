@@ -9,7 +9,7 @@ type Props = {
 export function SuperEvidencePanel({ evidence, rounds }: Props) {
   return <div className="stack" style={{ gap: 12 }}>
     <div className="human" role="note">
-      HUMAN-ONLY SUPERALPHA SUBMISSION · ZERO AGENT AUTO-SUBMIT — Agents validate, pair, search, and audit local constituent concentration only. Final SuperAlpha submission must be executed manually by the researcher on WorldQuant BRAIN.
+      The Submission Hub supports Regular, Power Pool and ATOM. Review SuperAlpha evidence here and submit SuperAlphas directly on BRAIN.
     </div>
     <section className="panel stack" style={{ gap: 8 }}>
       <h2 style={{ margin: 0 }}>Readiness Evidence Pack ({evidence.length})</h2>

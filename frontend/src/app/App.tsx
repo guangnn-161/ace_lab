@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, connectEvents, describe, post, useEvents, useResource, type Connection } from "../lib/api";
 import { desktop, isDesktop } from "../lib/desktop";
+import { SubmissionStatus, submissionStatus } from "../lib/submission";
 import type { Ack, AutoApproveState, BridgeFeedback, BridgeOverview, Command, Dashboard, Health, Note, PendingWrite, Project, Status, Thread, View } from "../lib/types";
 import { SkillsPanel } from "../features/skills/SkillsPanel";
 import { GatesPanel } from "../features/gates/GatesPanel";
@@ -120,6 +121,7 @@ function Shell({ login, setLogin, reload }: { login: boolean; setLogin: (open: b
   const project = projects.data?.find(p => p.id === pid);
   const writes = useResource<PendingWrite[]>(pid && "/projects/" + pid + "/pending-writes", revision);
   const autoApprove = useResource<AutoApproveState>(pid && `/projects/${encodeURIComponent(pid)}/auto-approve`, revision);
+  const submitStatus = submissionStatus(autoApprove.data?.policy);
   const pending = writes.data?.filter(w => w.status === "pending").length;
   const [thread, setThread] = useState<Thread>();
   const [rail, setRail] = useState<"chat" | "approvals">("chat");
@@ -353,7 +355,8 @@ function Shell({ login, setLogin, reload }: { login: boolean; setLogin: (open: b
     }
   }
 
-  return <ActivityProvider projectId={pid} revision={revision}><div className="app" data-sidebar={sidebar} style={{
+  return <SubmissionStatus.Provider value={submitStatus}>
+    <ActivityProvider projectId={pid} revision={revision}><div className="app" data-sidebar={sidebar} style={{
     gridTemplateColumns: (sidebar === "expanded" ? 192 : sidebar === "collapsed" ? 52 : 0) +
       "px minmax(0, 1fr) " + (assistant ? width : 0) + "px",
   }}>
@@ -379,7 +382,7 @@ function Shell({ login, setLogin, reload }: { login: boolean; setLogin: (open: b
       {autoApprove.data?.policy.kill_switch
         ? <button className="pill fail" title="Kill Switch active — open Approvals" onClick={openApprovals}>Kill Switch</button>
         : autoApprove.data?.policy.enabled &&
-          <button className="pill pass" title="Auto-Approve active (ZERO_AUTO_SUBMIT) — open Approvals" onClick={openApprovals}>
+          <button className="pill pass" title={`Auto-Approve active · ${submitStatus} — open Approvals`} onClick={openApprovals}>
             <i className="dot pulse-dot" />Auto-Approve
           </button>}
       <button className="icon" aria-label="Toggle left sidebar" title="Toggle left sidebar (Ctrl+B)" onClick={toggleLeft}><Icon route="left" /></button>
@@ -482,5 +485,5 @@ function Shell({ login, setLogin, reload }: { login: boolean; setLogin: (open: b
         <button onClick={() => setModal(false)}>Close</button>
       </div>
     </dialog>}
-  </div></ActivityProvider>;
+  </div></ActivityProvider></SubmissionStatus.Provider>;
 }

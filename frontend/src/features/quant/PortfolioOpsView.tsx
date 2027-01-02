@@ -1,12 +1,13 @@
-import { useState, type ReactNode } from "react";
+import { useContext, useState, type ReactNode } from "react";
 import { SessionRequiredBanner } from "../../components/SessionRequiredBanner";
 import { post } from "../../lib/api";
+import { batchSelection, selectionLabel, SubmissionStatus } from "../../lib/submission";
 import { object, rows, str, studioPost, type Row } from "../../lib/studioApi";
-import { AlphaRankingsPanel } from "./AlphaRankingsPanel";
+import { AlphaDatabase, AlphaRankingsPanel } from "./AlphaRankingsPanel";
 import { Card, display, Properties, Sections, Table, useStudio, useTask, type Columns, type QuantProps, type SectionProps } from "./shared";
 
-const tabs = { rankings: "Alpha Rankings", quality: "Quality Guards & Radar", ops: "Ops Center & Overfit",
-  submission: "Submission Hub (Human-Only)", gates: "Gates & Bridge" };
+const tabs = { rankings: "Alpha Rankings", database: "Alpha Database", quality: "Quality Guards & Radar", ops: "Ops Center & Overfit",
+  submission: "Submission Hub", gates: "Gates & Bridge" };
 
 function Report({ title, path, columns }: { title: string; path: string; columns?: Columns }) {
   const resource = useStudio(path);
@@ -60,6 +61,8 @@ function Submission({ query, region, projectId, ask }: Pick<QuantProps, "ask"> &
   const staging = useStudio("submission-hub/staging" + query);
   const classifications = useStudio("submission-hub/classifications" + query);
   const reviews = useStudio("submission-hub/review" + query);
+  const submitStatus = useContext(SubmissionStatus);
+  const batches = rows(reviews.data).map(batch => ({ ...batch, alphas: selectionLabel(batchSelection(batch)) }));
   const task = useTask();
   const [notice, setNotice] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
@@ -98,7 +101,7 @@ function Submission({ query, region, projectId, ask }: Pick<QuantProps, "ask"> &
   }
 
   return <>
-    <div className="human" role="note">ZERO AUTO-SUBMIT · Only a human can dispatch a sealed batch to BRAIN. Review the selected alphas and blockers first. Reconcile uncertain results before retrying.</div>
+    <div className="human" role="note">{submitStatus} · Review the selected alphas and blockers first. Reconcile uncertain results before retrying.</div>
     <SessionRequiredBanner error={task.error} />
     {notice && <output>{notice}</output>}
     <Card title="Staging list" resource={staging}>
@@ -139,15 +142,14 @@ function Submission({ query, region, projectId, ask }: Pick<QuantProps, "ask"> &
         </form>} />
     </Card>
     <Card title="Reviews" resource={reviews}>
-      <Table data={rows(reviews.data)} columns={{ id: "Batch", status: "Status", selected_alpha_ids: "Alphas", brain_day: "BRAIN day", daily_submit_cap: "Daily cap" }}
+      <Table data={batches} columns={{ id: "Batch", status: "Status", alphas: "Alphas", brain_day: "BRAIN day", daily_submit_cap: "Daily cap" }}
         actions={batch => {
           const key = JSON.stringify([batch.id, batch.batch_hash, batch.pool_hash]);
-          const sealed = batch.status === "SEALED" && str(batch.id) && str(batch.batch_hash) && str(batch.pool_hash);
+          const sealed = batch.status === "SEALED" && str(batch.alphas) && str(batch.id) && str(batch.batch_hash) && str(batch.pool_hash);
           return <div className="submission-summary">
             {rows(batch.blockers).map((b, i) => <p className="warn" key={i}>{display(b.message || b.code)}</p>)}
             {sealed && confirming === key ? <>
-              <strong className="submission-warn">Send {display(batch.selected_alpha_ids)} to BRAIN?</strong>
-              <span>{region} · {rows(batch.selection).map(item => display(item.track)).join(", ")}</span>
+              <strong className="submission-warn">Send {display(batch.alphas)} to BRAIN ({region})?</strong>
               <code>Batch hash {str(batch.batch_hash)}</code>
               <code>Pool hash {str(batch.pool_hash)}</code>
               <button className="submission-warn" disabled={task.busy} onClick={() => reviewAction(batch, "dispatch")}>Confirm Final Dispatch</button>
@@ -171,6 +173,7 @@ export function PortfolioOpsView({ section = "rankings", choose, children, proje
     <header><small>{ctx.region} · Governance</small><h1>Portfolio &amp; Ops</h1></header>
     <Sections tabs={tabs} section={section} choose={choose} />
     {section === "rankings" ? <AlphaRankingsPanel {...props} />
+      : section === "database" ? <AlphaDatabase />
       : section === "gates" ? children : section === "submission" ? <Submission key={projectId + query} query={query} region={ctx.region} projectId={projectId} ask={props.ask} />
       : section === "ops" ? <Ops query={query} /> : <Quality query={query} />}
   </div>;

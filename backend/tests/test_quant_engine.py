@@ -8,10 +8,11 @@ import time
 import httpx
 import pytest
 from ace_lab.config import Settings
+from ace_lab.quant.alpha_store import AlphaStore
 from ace_lab.quant.router import QuantEngine
 
 
-def _make_engine(tmp_path):
+def _make_engine(tmp_path, submit_response=None):
     settings = Settings(home=tmp_path / "lab", config_dir=tmp_path / "cfg")
     (settings.home / "secrets").mkdir(parents=True, exist_ok=True)
     (settings.home / "data").mkdir(parents=True, exist_ok=True)
@@ -19,7 +20,9 @@ def _make_engine(tmp_path):
 
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.path.endswith("/submit"):
-            return httpx.Response(200, json={"status": "SUBMITTED"})
+            if callable(submit_response):
+                return submit_response(req)
+            return submit_response or httpx.Response(200, json={"status": "SUBMITTED"})
         return httpx.Response(404, json={})
 
     eng = QuantEngine(settings, brain_transport=httpx.MockTransport(handler))
@@ -42,6 +45,11 @@ def _make_engine(tmp_path):
             "(12,'sp1','own && in(datacategories, \"pv\") -> 1','USA',1,'TOP3000','FAST',3.5,4.2,0.07,None,None,None,0.4,0.4,None,0,1,'[]',0,'','P0Y0M0D',0,'{}','{}',0,'U1','simulation','{}')"
             .replace("None", "NULL")
         )
+    # The confirmation fixture must carry current, resolved official checks.
+    AlphaStore(eng.db).upsert("U1", {
+        "id": "pp1", "status": "UNSUBMITTED", "regular": "rank(ts_backfill(close, 5))", "self_corr": .4, "prod_corr": .3,
+        "powerpool_corr": .2, "checks": [{"name": "LOW_SHARPE", "result": "PASS"}],
+    }, source="evidence", official=True)
     return eng
 
 
@@ -97,6 +105,114 @@ def test_local_pnl_corr_and_legacy_invalid_dates(tmp_path):
             assert res["matrix"]["pp1"]["cf1"] == pytest.approx(1.0, abs=0.01)
             bad = c.post("/api/analytics/local-corr", json={"alpha_ids": ["pp1", "sp1"], "threshold": 0.7}).json()
             assert bad["available"] is False and bad["invalid_date_ids"] == ["sp1"]
+    finally:
+        eng.close()
+
+
+def test_executive_unlimited_and_finite_caps(tmp_path):
+    eng = _make_engine(tmp_path)
+    try:
+        eng.master_regular.create_run("r1", {"send_cap": 7})
+        eng.master_super.create_run("s1", {"send_cap": 5, "preview_cap": 0})
+        finite = eng.rankings.executive("U1")
+        assert finite["master_regular"]["send_cap"] == 7
+        assert finite["master_super"]["send_cap"] == 5
+        assert finite["master_super"]["runs"][0]["preview_cap"] == 0
+        eng.master_regular.create_run("r2", {"send_cap": None})
+        eng.master_super.create_run("s2", {"send_cap": None, "preview_cap": None})
+        mixed = eng.rankings.executive("U1")
+        for key, cap in (("master_regular", 7), ("master_super", 5)):
+            assert mixed[key]["send_cap"] is None
+            assert {r["send_cap"] for r in mixed[key]["runs"]} == {cap, None}
+        assert {r["preview_cap"] for r in mixed["master_super"]["runs"]} == {0, None}
+    finally:
+        eng.close()
+
+
+@pytest.mark.parametrize(("code", "payload", "confirmed"), [
+    (201, None, True),
+    (200, {"status": "SUBMITTED"}, True),
+    (200, {"status": "ACTIVE"}, True),
+    (200, {"submitted": True}, True),
+    (200, {"ok": True}, True),
+    (200, {"success": True, "message": "Successfully submitted", "detail": "no errors"}, True),
+    (200, {"status": "ACTIVE", "checks": [{"result": "PASS", "message": "No errors"}]}, True),
+    (200, {"status": 201, "result": "FAILED"}, False),
+    (200, {"ok": True, "result": "FAIL"}, False),
+    (200, {"status": 201, "foo": "bar"}, False),
+    (201, {"status": 201}, False),
+    (200, {"status": 200}, False),
+    (200, {"submitted": True, "verdict": "DENIED"}, False),
+    (200, {"ok": True, "outcome": "CANCELLED"}, False),
+    (200, {"success": True, "state": "PENDING"}, False),
+    (200, {"status": "ACTIVE", "checks": [{"result": "PASS"}, {"result": "INVALID"}]}, False),
+    (200, {"ok": True, "result": {"checks": ["PASS", "CONFLICT"]}}, False),
+    (200, {"status": "SUBMITTED", "checks": {"validation": "CANCELED"}}, False),
+    (200, {"ok": True, "message": "Submission failed: private diagnostic"}, False),
+    (200, {"ok": True, "detail": "Not submitted"}, False),
+    (200, {"status": "SUBMITTED", "ok": False}, False),
+    (200, {"status": "ACTIVE", "success": False}, False),
+    (200, {"status": 201, "submitted": False}, False),
+    (200, {"status": "REJECTED", "success": True}, False),
+    (200, {"status": "UNSUBMITTED"}, False),
+    (200, {"status": "SUBMITTED", "error": "private diagnostic"}, False),
+    (200, {"status": "SUBMITTED", "errors": ["private diagnostic"]}, False),
+    (200, {"status": "SUBMITTED", "detail": "private diagnostic"}, False),
+    (200, {"unexpected": "private diagnostic"}, False),
+    (200, ["private diagnostic"], False),
+    (200, {}, False),
+    (200, None, False),
+])
+def test_http_submit_requires_confirmation(tmp_path, code, payload, confirmed):
+    eng = _make_engine(tmp_path, httpx.Response(code, json=payload))
+    try:
+        hub = eng.hub
+        hub.add_staging(hub.classify_alpha("pp1")["id"], "POWER_POOL")
+        review = hub.create_review_preview("USA", ["pp1"], daily_submit_cap=1)
+        result = hub.confirm_review_batch(review["id"], confirmation_id=review["id"],
+                                          batch_hash=review["batch_hash"], pool_hash=review["pool_hash"])
+        outcome = result["outcomes"][0]
+        stage = hub.list_staging()["items"][0]
+        record = AlphaStore(eng.db).dossier("U1", "pp1")
+        if confirmed:
+            assert result["status"] == outcome["status"] == stage["status"] == "SUBMITTED"
+            assert record["status"] == (payload or {}).get("status", "SUBMITTED")
+        else:
+            assert result["status"] == "BLOCKED"
+            assert outcome == {"alpha_id": "pp1", "status": "ERROR", "error": "SUBMISSION_UNCONFIRMED"}
+            assert "private diagnostic" not in result["preflight_json"]
+            assert stage["status"] == "STAGED" and stage["submitted_at"] is None
+            assert record["status"] == "UNSUBMITTED"
+        assert hub._submitted_today("U1") == int(confirmed)
+        with eng.db.connect() as conn:
+            receipts = conn.execute(
+                "SELECT count(*) FROM submission_audit_events WHERE event_type='SUBMISSION_RECEIPT'"
+            ).fetchone()[0]
+            assert receipts == int(confirmed)
+    finally:
+        eng.close()
+
+
+@pytest.mark.parametrize("failed_method", ["POST", "GET"])
+def test_submit_retry_cannot_override_failure(tmp_path, failed_method):
+    methods = []
+
+    def respond(req):
+        methods.append(req.method)
+        if len(methods) > 1 and methods[-2] == failed_method:
+            return httpx.Response(201)
+        payload = {"ok": True, "result": "FAIL"} if req.method == failed_method else {}
+        return httpx.Response(200, json=payload, headers={"Retry-After": "0.001"})
+
+    eng = _make_engine(tmp_path, respond)
+    try:
+        hub = eng.hub
+        review = hub.create_review_preview("USA", ["pp1"], daily_submit_cap=1)
+        result = hub.confirm_review_batch(review["id"], confirmation_id=review["id"],
+                                          batch_hash=review["batch_hash"], pool_hash=review["pool_hash"])
+        assert result["status"] == "BLOCKED"
+        assert methods == (["POST"] if failed_method == "POST" else ["POST", "GET"])
+        assert hub._submitted_today("U1") == 0
     finally:
         eng.close()
 

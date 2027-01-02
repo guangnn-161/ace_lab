@@ -113,6 +113,8 @@ class PermissionService:
             # This exact ranking preset is a filter on a fixed GET endpoint.
             if args.get("preset") == "submit_ready":
                 args = {k: v for k, v in args.items() if k != "preset"}
+        if name in _WEBVIEW_WRITES and _final_selector(args):
+            return "deny", "zero_auto_submit"
         if name in {"confirm", "ace_lab_confirm"}:
             return "deny", "zero_auto_submit"
         if name.startswith("ace_lab_hub_"):

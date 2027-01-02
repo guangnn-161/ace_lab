@@ -19,8 +19,12 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
+
 from . import fastexpr
-from .brain import BrainClient, SessionExpired
+from .alpha_store import PASSED_GATE_SQL, STATUSES, AlphaStore, timestamp
+from .alpha_store import extract_checks as _extract_checks
+from .brain import BrainClient, SessionExpired, _retry, _sleep
 from .catalog import CatalogService
 from .db import QuantDB
 from .jobs import JobRunner
@@ -60,12 +64,6 @@ def _extract_expr(row: dict[str, Any]) -> str:
         elif isinstance(block, str) and block.strip():
             return block
     return str(row.get("expression") or row.get("code") or "")
-
-
-def _extract_checks(row: dict[str, Any]) -> list[dict[str, Any]]:
-    is_block = row.get("is") or row.get("inSample") or {}
-    checks = is_block.get("checks") if isinstance(is_block, dict) else []
-    return [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
 
 
 def extract_check_summary(checks: list[dict[str, Any]]) -> dict[str, Any]:
@@ -133,6 +131,7 @@ def _check_telemetry(
 ) -> dict[str, Any]:
     all_checks_pass = (
         bool(checks)
+        and all(str(c.get("result", "")).upper() in ("PASS", "WARNING") for c in checks)
         and cs["n_fail"] == cs["n_error"] == cs["n_pending"] == 0
         and self_val is not None
         and abs(self_val) < threshold
@@ -183,16 +182,20 @@ def _gate_verdict(sharpe: float | None, fitness: float | None, checks: list[dict
     failed = [
         str(c.get("name") or c.get("test") or "CHECK").upper()
         for c in checks
-        if str(c.get("result") or c.get("status") or "").upper() == "FAIL"
+        if str(c.get("result") or c.get("status") or "").strip().upper() == "FAIL"
     ]
     by_name = {
         str(c.get("name") or c.get("test") or "").upper(): str(c.get("result") or c.get("status") or "").upper()
         for c in checks
     }
     explicit_pass = by_name.get("LOW_SHARPE") == "PASS" and by_name.get("LOW_FITNESS") == "PASS"
-    metric_pass = sharpe is not None and fitness is not None and sharpe >= 1.58 and fitness >= 1.0
-    passed = not failed and (explicit_pass or metric_pass)
+    metric_pass = _finite(sharpe) is not None and _finite(fitness) is not None and sharpe >= 1.58 and fitness >= 1.0
     reasons = list(failed)
+    for check in checks:
+        result = str(check.get("result") or check.get("status") or "").strip().upper()
+        if result in {"PENDING", "ERROR"}:
+            reasons.append(f"{check.get('name') or 'CHECK'}:{result}")
+    passed = not reasons and (explicit_pass or metric_pass)
     if not passed and not reasons:
         if sharpe is None or sharpe < 1.58:
             reasons.append("LOW_SHARPE")
@@ -278,6 +281,7 @@ class SimulationService:
         self.catalog = catalog
         self.rankings = rankings
         self.ledger = TrialLedger(db)
+        self._sync_lock = threading.Lock()
 
     def _owner(self) -> str:
         ident = self.brain.verified_identity()
@@ -287,13 +291,13 @@ class SimulationService:
         with self.db.connect() as conn:
             total = int(conn.execute("SELECT count(*) FROM sim_results").fetchone()[0] or 0)
             passed = int(
-                conn.execute("SELECT count(*) FROM sim_results WHERE passed_gate = 1").fetchone()[0]
+                conn.execute(f"SELECT count(*) FROM sim_results WHERE {PASSED_GATE_SQL}").fetchone()[0]
                 or 0
             )
             by_region = [
                 {"region": r[0], "count": int(r[1]), "passed": int(r[2] or 0)}
                 for r in conn.execute(
-                    "SELECT region, count(*), sum(CASE WHEN passed_gate=1 THEN 1 ELSE 0 END) "
+                    f"SELECT region, count(*), sum(CASE WHEN {PASSED_GATE_SQL} THEN 1 ELSE 0 END) "
                     "FROM sim_results GROUP BY region ORDER BY region"
                 )
             ]
@@ -307,7 +311,7 @@ class SimulationService:
                 dict(r)
                 for r in conn.execute(
                     "SELECT alpha_id, expression AS expr, sharpe, fitness, region, delay "
-                    "FROM sim_results WHERE passed_gate=1 ORDER BY fitness DESC LIMIT 8"
+                    f"FROM sim_results WHERE {PASSED_GATE_SQL} ORDER BY fitness DESC LIMIT 8"
                 )
             ]
         return {
@@ -347,7 +351,7 @@ class SimulationService:
             return [
                 str(r[0])
                 for r in conn.execute(
-                    f"SELECT alpha_id FROM sim_results WHERE passed_gate = 1 {cond} "
+                    f"SELECT alpha_id FROM sim_results WHERE {PASSED_GATE_SQL} {cond} "
                     "ORDER BY fitness DESC, created_at DESC LIMIT ?",
                     args,
                 )
@@ -355,7 +359,7 @@ class SimulationService:
             ]
 
     def _upsert_alpha(
-        self, raw: dict[str, Any], owner: str, *, preserve_evidence: bool = True
+        self, raw: dict[str, Any], owner: str, *, preserve_evidence: bool = True, source="simulation"
     ) -> tuple[bool, bool, dict[str, Any]]:
         """Persist a finished alpha payload into sim_results. Returns (inserted, passed, summary)."""
         alpha_id = str(raw.get("id") or raw.get("alpha_id") or "").strip()
@@ -419,6 +423,7 @@ class SimulationService:
                     ),
                 )
                 inserted = True
+            AlphaStore(conn).upsert(owner, {"status": "UNSUBMITTED", **raw}, source=source)
 
         bps = round(margin * 10000.0, 2) if margin is not None else None
         summary = {
@@ -616,12 +621,14 @@ class SimulationService:
             return stop.is_set() or (should_cancel is not None and should_cancel())
 
         def run_corr(fetch, aid: str):
+            # A skipped sibling must not mask the original in-flight cancellation
+            # or auth exception. Cancellation is checked again before any write.
             while not corr_sem.acquire(timeout=0.25):
                 if cancelled():
-                    raise CancelledError()
+                    return {}
             try:
                 if cancelled():
-                    raise CancelledError()
+                    return {}
                 return fetch(aid, should_cancel=cancelled, max_wait=corr_timeout)
             finally:
                 corr_sem.release()
@@ -664,11 +671,7 @@ class SimulationService:
                 pool.shutdown(wait=False, cancel_futures=True)
 
             checks_raw = fetched.get("submission_checks", {})
-            check_block = checks_raw.get("is") if isinstance(checks_raw, dict) else None
-            if not isinstance(check_block, dict):
-                check_block = checks_raw if isinstance(checks_raw, dict) else {}
-            checks = check_block.get("checks")
-            checks = [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
+            checks = _extract_checks(checks_raw) if isinstance(checks_raw, dict) else []
             cs = extract_check_summary(checks)
 
             def fetch_corr(step: str) -> None:
@@ -710,12 +713,11 @@ class SimulationService:
             with write_lock, self.db.connect() as conn:
                 if cancelled():
                     raise CancelledError()
-                cond = "alpha_id = ? AND alpha_owner = ?" if owner else "alpha_id = ?"
-                args: tuple[Any, ...] = (aid, owner) if owner else (aid,)
                 row = conn.execute(
-                    f"SELECT id, evidence_json, self_corr, prod_corr, powerpool_corr FROM sim_results "
-                    f"WHERE {cond} ORDER BY created_at DESC, id DESC LIMIT 1",
-                    args,
+                    "SELECT id, evidence_json, self_corr, prod_corr, powerpool_corr, expression, region, delay, "
+                    "universe, neutralization, sharpe, fitness, created_at FROM sim_results "
+                    "WHERE alpha_id=? AND alpha_owner=? ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (aid, owner),
                 ).fetchone()
                 ev = json.loads(row[1] or "{}") if row and (fetched or skip_checks) else {}
                 if skip_checks:
@@ -737,21 +739,31 @@ class SimulationService:
                         ev["production"] = prod_d
                     elif row[3] is not None:
                         stored_prod = row[3]
-                    checks_fetched = "submission_checks" in fetched
+                    checks_fetched = "submission_checks" in fetched and bool(checks)
                     if checks_fetched:
-                        ev.update(submission_tests=checks, check_summary=cs, **telemetry)
+                        ev.update(submission_tests=checks, check_summary=cs, evidence_at=time.time(), **telemetry)
                     conn.execute(
                         "UPDATE sim_results SET self_corr=?, prod_corr=?, powerpool_corr=?, "
-                        "tests_failed=COALESCE(?, tests_failed), evidence_json=? WHERE id=?",
+                        "evidence_json=? WHERE id=?",
                         (
                             stored_self if stored_self is not None else row[2],
                             stored_prod if stored_prod is not None else row[3],
                             pp_val if checks_fetched and pp_val is not None else row[4],
-                            cs["n_fail"] if checks_fetched else None,
                             json.dumps(ev),
                             row[0],
                         ),
                     )
+                if fetched:
+                    data = {"id": aid, "self_corr": self_val, "prod_corr": prod_val, "powerpool_corr": pp_val}
+                    if "submission_checks" in fetched:
+                        data["checks"] = checks
+                    if row:
+                        data.update({k: row[k] for k in ("expression", "region", "delay", "universe",
+                                                        "neutralization", "sharpe", "fitness", "created_at")})
+                    store = AlphaStore(conn)
+                    store.upsert(owner, data, official=True, source="evidence")
+                    if telemetry["all_checks_pass"]:
+                        telemetry["all_checks_pass"] = store.dossier(owner, aid)["all_checks_pass"]
             result = {
                 "alpha_id": aid,
                 "self": self_d,
@@ -828,13 +840,16 @@ class SimulationService:
             ok = val is not None and abs(val) < threshold
             if val is not None:
                 with self.db.connect() as conn:
-                    cond = "alpha_id = ? AND alpha_owner = ?" if owner else "alpha_id = ?"
-                    args: tuple[Any, ...] = (aid, owner) if owner else (aid,)
                     row = conn.execute(
-                        f"SELECT id FROM sim_results WHERE {cond} ORDER BY created_at DESC LIMIT 1", args
+                        "SELECT id FROM sim_results WHERE alpha_id=? AND alpha_owner=? "
+                        "ORDER BY created_at DESC LIMIT 1", (aid, owner)
                     ).fetchone()
                     if row:
                         conn.execute("UPDATE sim_results SET prod_corr = ? WHERE id = ?", (val, row[0]))
+                    store = AlphaStore(conn)
+                    store.upsert(owner, {"id": aid, "prod_corr": val}, source="prod_corr", official=True)
+                    detail = store.dossier(owner, aid)
+                    ok = ok and detail["all_checks_pass"] and abs(detail["self_corr"]) < threshold
             results.append({"alpha_id": aid, "value": val, "submittable": ok, "threshold": threshold})
         sub = [r["alpha_id"] for r in results if r["submittable"]]
         return {"threshold": threshold, "results": results, "submittable": sub, "n_submittable": len(sub)}
@@ -876,10 +891,12 @@ class SimulationService:
                 fitness = _extract_metric(raw, "fitness")
                 checks = _extract_checks(raw)
                 _, is_pass, _ = _gate_verdict(sharpe, fitness, checks)
-                if passed_only and not is_pass:
+                if (passed_only and not is_pass) or not _extract_expr(raw):
+                    if raw.get("id"):
+                        AlphaStore(self.db).upsert(owner, {"status": "UNSUBMITTED", **raw}, source="sync_unsubmitted")
                     skipped += 1
                     continue
-                was_inserted, did_pass, info = self._upsert_alpha(raw, owner, preserve_evidence=True)
+                was_inserted, did_pass, info = self._upsert_alpha(raw, owner, source="sync_unsubmitted")
                 if not info:
                     skipped += 1
                     continue
@@ -905,6 +922,7 @@ class SimulationService:
 
     def sync_submitted_alphas(self, progress=None, should_cancel=None) -> dict[str, Any]:
         fetched = offset = 0
+        owner = self._owner()
         now = time.time()
         while not (should_cancel and should_cancel()):
             page = self.brain.list_user_alphas(status="ACTIVE", offset=offset, limit=50)
@@ -916,6 +934,7 @@ class SimulationService:
                     aid = str(raw.get("id") or "")
                     if not aid:
                         continue
+                    AlphaStore(conn).upsert(owner, {"status": "ACTIVE", **raw}, source="sync_submitted")
                     expr = _extract_expr(raw)
                     s_raw = raw.get("settings") or {}
                     metrics = {
@@ -930,7 +949,7 @@ class SimulationService:
                         (
                             aid, _parse_ts(raw.get("dateCreated")), now,
                             str(raw.get("status") or "ACTIVE"), str(s_raw.get("region") or ""),
-                            int(s_raw.get("delay") or 1), str(s_raw.get("universe") or ""),
+                            int(s_raw["delay"] if s_raw.get("delay") is not None else 1), str(s_raw.get("universe") or ""),
                             expr, "[]", "[]", "[]", json.dumps(metrics), json.dumps(raw),
                         ),
                     )
@@ -941,6 +960,122 @@ class SimulationService:
             if len(items) < 50 or offset >= int(page.get("count") or 0):
                 break
         return {"fetched": fetched, "cancelled": bool(should_cancel and should_cancel())}
+
+    def sync_incremental(self, *, statuses=STATUSES, page_size=50, overlap=3600,
+                         progress=None, should_cancel=None, expected_owner=None):
+        """Keep the date window fixed until its last page commits, even across auth renewal."""
+        owner = self._owner()
+        if not owner or (expected_owner and owner != expected_owner):
+            raise SessionExpired("BRAIN session required")
+        if not self._sync_lock.acquire(blocking=False):
+            raise ValueError("Incremental sync already running")
+        try:
+            return self._sync_pages(owner, statuses, max(1, min(50, page_size)), max(0, overlap),
+                                    progress, should_cancel)
+        finally:
+            self._sync_lock.release()
+
+    def _sync_pages(self, owner, statuses, size, overlap, progress, should_cancel):
+        seen, unsupported = set(), []
+        def result(cancelled=False):
+            return {"count": len(seen), "unsupported": unsupported, "cancelled": cancelled}
+
+        def error(status, message):
+            with self.db.connect() as conn:
+                conn.execute("INSERT INTO alpha_sync_state(owner,status_filter,last_error) VALUES (?,?,?) "
+                             "ON CONFLICT(owner,status_filter) DO UPDATE SET last_error=excluded.last_error",
+                             (owner, status, message))
+
+        for status in dict.fromkeys(statuses):
+            if status not in STATUSES:
+                raise ValueError("Unsupported alpha status")
+            with self.db.connect() as conn:
+                state = dict(conn.execute("SELECT * FROM alpha_sync_state WHERE owner=? AND status_filter=?",
+                                          (owner, status)).fetchone() or {})
+            cursor = json.loads(state.get("cursor") or "{}")
+            offset = cursor.get("offset", 0)
+            watermark = state.get("watermark_ts") or 0
+            peak = cursor.get("peak", watermark)
+            cutoff = datetime.fromtimestamp(watermark - overlap, UTC).isoformat() if watermark else None
+            synced = state["synced_count"] if offset else 0
+            # The initial listing already covers all ages. On later syncs rotate
+            # through one additional page per submitted status, newest submissions first.
+            transition = False
+            by_submission = False
+            transition_offset = cursor.get("transition_offset", 0)
+            retries = 0
+            while True:
+                if should_cancel and should_cancel():
+                    return result(True)
+                try:
+                    if self._owner() != owner:
+                        raise SessionExpired("BRAIN account changed")
+                    page = self.brain.list_user_alphas(
+                        status=status, cutoff_iso=None if transition else cutoff,
+                        offset=offset, limit=size, by_submission=by_submission,
+                    )
+                    if self._owner() != owner:
+                        raise SessionExpired("BRAIN account changed")
+                except SessionExpired:
+                    error(status, "WAITING_AUTH")
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    code = exc.response.status_code
+                    if code in (400, 422):
+                        if by_submission:
+                            # Some statuses only support creation order.
+                            by_submission = False
+                            continue
+                        unsupported.append(status)
+                        error(status, f"Unsupported filter ({code})")
+                        break
+                    if code == 429 and retries < 3:
+                        retries += 1
+                        try:
+                            _sleep(_retry(exc.response) or 2 ** (retries - 1), should_cancel)
+                        except CancelledError:
+                            return result(True)
+                        continue
+                    error(status, f"HTTP {code}")
+                    raise
+                retries = 0
+                items = page.get("results")
+                if not isinstance(items, list):
+                    raise TypeError("Invalid alpha page")
+                if should_cancel and should_cancel():
+                    return result(True)
+                total = page.get("count")
+                offset += len(items)
+                done = not items or (offset >= int(total) if total is not None else len(items) < size)
+                with self.db.transaction() as conn:
+                    store = AlphaStore(conn)
+                    for raw in items:
+                        aid = store.upsert(owner, {"status": status, **raw}, source="incremental")
+                        if not transition:
+                            peak = max(peak, timestamp(raw.get("dateCreated") or raw.get("createdAt")) or 0)
+                        if (status, aid) not in seen:
+                            seen.add((status, aid))
+                            synced += 1
+                    if transition:
+                        transition_offset = 0 if done else offset
+                    cursor = {"transition_offset": transition_offset} if transition_offset else {}
+                    if not transition and not done:
+                        cursor.update(offset=offset, peak=peak)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO alpha_sync_state(owner,status_filter,cursor,watermark_ts,"
+                        "last_sync_at,last_error,synced_count) VALUES (?,?,?,?,?,NULL,?)",
+                        (owner, status, json.dumps(cursor) if cursor else None,
+                         peak if done or transition else watermark, time.time(), synced))
+                if transition:
+                    break
+                if progress:
+                    progress(done=offset, total=int(total or offset), message=f"{status} · {offset} scanned")
+                if done:
+                    if not cutoff or status == "UNSUBMITTED":
+                        break
+                    transition = by_submission = True
+                    offset = transition_offset
+        return result()
 
     def my_alphas_report(self) -> dict[str, Any]:
         with self.db.connect() as conn:

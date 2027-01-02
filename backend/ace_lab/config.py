@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -66,6 +67,14 @@ class Settings:
     master_bridge_secret: str | None = field(default=None, repr=False)
     sim_batch_size: int = 10
     sim_concurrency: int = 10
+    bot_submit_enabled: bool = False
+    bot_submit_env_override: bool | None = None
+    telegram_enabled: bool = False
+    telegram_expiry_warning_seconds: int = 900
+    telegram_poll_seconds: float = 60.0
+    telegram_max_retries: int = 5
+    telegram_bot_token: str | None = field(default=None, repr=False)
+    telegram_chat_id: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.webview_rpc_url is not None:
@@ -89,6 +98,23 @@ class Settings:
             raise ValueError("sim_batch_size must be between 1 and 10")
         if not 1 <= self.sim_concurrency <= 16:
             raise ValueError("sim_concurrency must be between 1 and 16")
+        if type(self.bot_submit_enabled) is not bool or (
+            self.bot_submit_env_override is not None and type(self.bot_submit_env_override) is not bool
+        ):
+            raise ValueError("bot_submit_enabled must be a boolean")
+        if type(self.telegram_enabled) is not bool:
+            raise ValueError("telegram_enabled must be a boolean")
+        warning = self.telegram_expiry_warning_seconds
+        if type(warning) is not int or not 60 <= warning <= 7200:
+            raise ValueError("telegram_expiry_warning_seconds must be between 60 and 7200")
+        poll = self.telegram_poll_seconds
+        if type(poll) not in (int, float) or not 5 <= poll <= 3600 or not math.isfinite(poll):
+            raise ValueError("telegram_poll_seconds must be between 5 and 3600")
+        if type(self.telegram_max_retries) is not int or not 0 <= self.telegram_max_retries <= 10:
+            raise ValueError("telegram_max_retries must be between 0 and 10")
+        chat = self.telegram_chat_id
+        if chat is not None and (not isinstance(chat, str) or not re.fullmatch(r"-?[0-9]+", chat)):
+            raise ValueError("Expected one numeric Telegram chat ID")
 
     @property
     def db_path(self) -> Path:
@@ -103,6 +129,18 @@ class Settings:
 
         def option(name: str) -> Any:
             return os.getenv("ACE_LAB_" + name.upper(), config.get(name, getattr(defaults, name)))
+
+        bot = os.getenv("ACE_LAB_BOT_SUBMIT_ENABLED")
+        if bot is not None and bot.lower() not in {"true", "false", "1", "0"}:
+            raise ValueError("Invalid ACE_LAB_BOT_SUBMIT_ENABLED (expected true, false, 1 or 0)")
+        override = bot.lower() in {"true", "1"} if bot is not None else None
+        enabled = os.getenv("ACE_LAB_TELEGRAM_ENABLED")
+        if enabled is not None and enabled.lower() not in {"true", "false", "1", "0"}:
+            raise ValueError("Invalid telegram_enabled")
+
+        def number(name: str, parse: type) -> Any:
+            value = os.getenv("ACE_LAB_" + name.upper())
+            return parse(value) if value is not None else option(name)
 
         return cls(
             home=Path(option("home")).resolve(),
@@ -122,4 +160,14 @@ class Settings:
             acp_timeout=float(option("acp_timeout")),
             sim_batch_size=int(option("sim_batch_size")),
             sim_concurrency=int(option("sim_concurrency")),
+            bot_submit_enabled=option("bot_submit_enabled") if override is None else override,
+            bot_submit_env_override=override,
+            telegram_enabled=(
+                enabled.lower() in {"true", "1"} if enabled is not None else option("telegram_enabled")
+            ),
+            telegram_expiry_warning_seconds=number("telegram_expiry_warning_seconds", int),
+            telegram_poll_seconds=number("telegram_poll_seconds", float),
+            telegram_max_retries=number("telegram_max_retries", int),
+            telegram_bot_token=os.getenv("ACE_LAB_TELEGRAM_BOT_TOKEN") or None,
+            telegram_chat_id=os.getenv("ACE_LAB_TELEGRAM_CHAT_ID"),
         )

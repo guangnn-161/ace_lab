@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { LiveActivityBoard } from "../../components/LiveJobsDrawer";
 import { api, del, describe, patch, post, useEvents, useResource } from "../../lib/api";
 import { rows, scopeLabel, scopeQuery, str, studioPost } from "../../lib/studioApi";
+import { submissionStatus } from "../../lib/submission";
 import type { AutoApproveMode, AutoApproveState, MissionBlueprint, MissionSummary, Status, Thread } from "../../lib/types";
 import { Badge, Sections, useTask, type QuantProps } from "./shared";
 
@@ -19,27 +20,27 @@ const FALLBACK_BLUEPRINTS: MissionBlueprint[] = [
   {
     id: "power_pool_hunt", label: "Power Pool Discovery & Run", track: "POWER_POOL",
     target_view: "master", playbooks: ["wqb-data-discovery", "wqb-fastexpr-architect", "wqb-master-regular"],
-    summary: "Virgin fields → PP-budget FastExpr (≤8 ops, ≤3 fields) → Master Regular quote", default_send_cap: 20,
+    summary: "Virgin fields → PP-budget FastExpr (≤8 ops, ≤3 fields) → Master Regular quote", default_send_cap: 100,
   },
   {
     id: "regular_evolve", label: "Regular Multi-Engine Evolution", track: "REGULAR",
     target_view: "master", playbooks: ["wqb-master-regular", "wqb-fastexpr-architect"],
-    summary: "Import history + feed → forge/memetic/evolution → preflight & quote", default_send_cap: 25,
+    summary: "Import history + feed → forge/memetic/evolution → preflight & quote", default_send_cap: 100,
   },
   {
     id: "atom_single_dataset", label: "ATOM Single-Dataset Sprint", track: "ATOM",
     target_view: "master", playbooks: ["wqb-data-discovery", "wqb-master-regular"],
-    summary: "Lock 1 dataset (same_dataset_only) → distinct signals → ATOM draft & quote", default_send_cap: 20,
+    summary: "Lock 1 dataset (same_dataset_only) → distinct signals → ATOM draft & quote", default_send_cap: 100,
   },
   {
     id: "super_alpha_combo", label: "Master SuperAlphas Pipeline", track: "SUPER",
     target_view: "super", playbooks: ["wqb-master-super"],
-    summary: "Vocab → Selection (≥10) + Combo → 0-spend Source Manifest → Super quote", default_send_cap: 12,
+    summary: "Vocab → Selection (≥10) + Combo → 0-spend Source Manifest → Super quote", default_send_cap: 20,
   },
   {
     id: "rescue_and_tune", label: "Rescue Near-Miss Alphas", track: "REGULAR",
     target_view: "master", playbooks: ["wqb-simulation-tuner", "wqb-master-regular"],
-    summary: "Mine near-miss sim_results → rescue_tuner / closed_loop repairs → quote", default_send_cap: 15,
+    summary: "Mine near-miss sim_results → rescue_tuner / closed_loop repairs → quote", default_send_cap: 100,
   },
   {
     id: "submission_prep", label: "Submission Readiness & Batch Prep", track: "POWER_POOL",
@@ -95,7 +96,9 @@ export function AiMissionsView({
   const [selectedBp, setSelectedBp] = useState<string>("power_pool_hunt");
   const [objective, setObjective] = useState("");
   const [agentId, setAgentId] = useState("");
-  const [sendCap, setSendCap] = useState(20);
+  const [sendCap, setSendCap] = useState<number>();
+  const [unlimitedSims, setUnlimitedSims] = useState(false);
+  const [unlimitedCycles, setUnlimitedCycles] = useState(false);
   const [splitEnabled, setSplitEnabled] = useState(false);
   const [autoOrchestrate, setAutoOrchestrate] = useState(true);
   const [approvalMode, setApprovalMode] = useState<AutoApproveMode>("inherit");
@@ -144,7 +147,8 @@ export function AiMissionsView({
 
   function chooseBlueprint(bp: MissionBlueprint) {
     setSelectedBp(bp.id);
-    setSendCap(bp.default_send_cap);
+    setSendCap(undefined);
+    setUnlimitedSims(false);
   }
 
   function launch() {
@@ -167,12 +171,12 @@ export function AiMissionsView({
           },
           datasets: ctx.selected_datasets,
           fields: ctx.selected_fields,
-          send_cap: sendCap,
+          send_cap: unlimitedSims ? null : sendCap ?? activeBp.default_send_cap,
           agent_id: agentId || undefined,
           split_enabled: splitEnabled,
           auto_orchestrate: autoOrchestrate,
           auto_approve_mode: approvalMode,
-          max_cycles: maxCycles,
+          max_cycles: unlimitedCycles ? null : maxCycles,
           auto_start: true,
         },
       );
@@ -189,7 +193,6 @@ export function AiMissionsView({
       agent_id: m.thread.agent_id || "codex-acp",
       model_id: m.thread.model_id ?? null,
       effort: (m.thread.effort as Thread["effort"]) ?? null,
-      persona_id: m.thread.persona_id ?? null,
       parent_thread_id: null,
       access: (m.thread.access as Thread["access"]) || "read_write",
       status: (m.thread.status as Thread["status"]) || "ready",
@@ -291,8 +294,8 @@ export function AiMissionsView({
       </div>
       <div className="row wrap" style={{ gap: 8 }}>
         <span className={"autonomy-pill" + (policy?.kill_switch ? " fail" : policy?.enabled ? " pass" : "")}>
-          <i className="dot" />{policy?.kill_switch ? "Kill Switch Active · All Auto Paused"
-            : policy?.enabled ? "Auto-Approve ON · ZERO_AUTO_SUBMIT" : "0-Spend Auto · Human Gate on Sim & Submit"}
+          <i className="dot" />{policy?.kill_switch ? "Kill Switch Active" : policy?.enabled ? "Auto-Approve ON" : "Auto-Approve OFF"}
+          {" · "}{submissionStatus(policy)}
         </span>
         {waitingTotal > 0 && <button type="button" className="warn" onClick={openApprovals}>
           Review Approvals ({waitingTotal})
@@ -346,8 +349,13 @@ export function AiMissionsView({
         </label>
         <label>
           Sim Cap
-          <input type="number" min={0} max={500} value={sendCap} style={{ width: 78 }}
-            onChange={e => setSendCap(Math.max(0, Math.min(500, Number(e.target.value) || 0)))} />
+          <input type="number" min={0} step={1} value={sendCap ?? activeBp.default_send_cap}
+            disabled={unlimitedSims} style={{ width: 90 }}
+            onChange={e => setSendCap(Math.max(0, Math.trunc(Number(e.target.value) || 0)))} />
+        </label>
+        <label className="row mission-split-toggle">
+          <input type="checkbox" checked={unlimitedSims} onChange={e => setUnlimitedSims(e.target.checked)} />
+          Unlimited sims (local)
         </label>
         <label>Auto-Approve
           <select aria-label="Mission auto-approve" value={approvalMode}
@@ -365,13 +373,19 @@ export function AiMissionsView({
         </label>
         <label>
           Max Cycles
-          <input type="number" min={1} max={10} step={1} value={maxCycles} style={{ width: 78 }}
-            onChange={e => setMaxCycles(Math.max(1, Math.min(10, Math.trunc(Number(e.target.value) || 1))))} />
+          <input type="number" min={1} step={1} value={maxCycles} disabled={unlimitedCycles} style={{ width: 90 }}
+            onChange={e => setMaxCycles(Math.max(1, Math.trunc(Number(e.target.value) || 1)))} />
         </label>
-        <button type="button" className="primary mission-launch-btn" disabled={!projectId || task.busy} onClick={launch}>
+        <label className="row mission-split-toggle">
+          <input type="checkbox" checked={unlimitedCycles} onChange={e => setUnlimitedCycles(e.target.checked)} />
+          Unlimited cycles
+        </label>
+        <button type="button" className="primary mission-launch-btn" disabled={!projectId || task.busy || policy?.kill_switch} onClick={launch}>
           {task.busy ? "Launching…" : "Launch AI Mission"}
         </button>
       </div>
+      <small>Sim Cap is the campaign budget. Set it to 0 for zero spend. Unlimited still follows BRAIN quotas,
+        rate limits and mandatory approvals.</small>
     </section>
 
     <section className="stack" style={{ gap: 10 }}>
@@ -384,7 +398,7 @@ export function AiMissionsView({
       {!missions.length ? <section className="panel stack">
         <p style={{ margin: 0 }}>
           No AI Missions launched yet. Pick a blueprint and an approval mode above.
-          Final BRAIN submission always requires human approval.
+          {" "}Review the project submission policy in Approvals.
         </p>
       </section> : missions.map(m => <article key={m.id} className="panel stack mission-card">
         <div className="row wrap" style={{ gap: 8 }}>
@@ -393,7 +407,7 @@ export function AiMissionsView({
               <strong>{m.title}</strong>
               <Badge value={m.track} />
               <span className={"badge " + statusTone(m.status)}>{STATUS_LABEL[m.status]}</span>
-              <span className="badge">Cycle {m.cycle ?? 1}/{m.max_cycles ?? 3}</span>
+              <span className="badge">Cycle {m.cycle ?? 1}/{m.max_cycles ?? "Unlimited"}</span>
               <span className={autoEnabled(m) ? "badge pass" : "badge warn"}>
                 {m.paused ? "Paused" : autoEnabled(m) ? "Orchestration: ON" : "Orchestration: OFF"}
               </span>
@@ -401,7 +415,7 @@ export function AiMissionsView({
             </div>
             <small>
               {m.scope.region} · D{m.scope.delay} · {m.scope.universe} · {m.scope.neutralization} ·
-              {" "}Cap {m.send_cap} · {m.fields.length ? `${m.fields.length} pinned fields` : "AI Auto-Discover"}
+              {" "}Campaign budget {m.send_cap ?? "Unlimited (local)"} · {m.fields.length ? `${m.fields.length} pinned fields` : "AI Auto-Discover"}
             </small>
           </div>
           <div className="row wrap" style={{ gap: 6 }}>
@@ -439,7 +453,7 @@ export function AiMissionsView({
 
         <div className="row wrap" style={{ gap: 6 }}>
           <button type="button" className="primary" onClick={() => openMissionThread(m)}>Open Live Thread</button>
-          <button type="button" disabled={task.busy} onClick={() =>
+          <button type="button" disabled={task.busy || policy?.kill_switch} onClick={() =>
             updateOrchestration(m, autoEnabled(m) ? { paused: true } : { auto_orchestrate: true, paused: false })}>
             {autoEnabled(m) ? "Pause Auto" : "Resume Auto"}
           </button>
@@ -451,7 +465,7 @@ export function AiMissionsView({
             Review Approvals ({m.pending_approvals.pending_count})
           </button>}
           {(m.status === "waiting_approval" || m.status === "completed" || m.status === "stopped") &&
-            <button type="button" disabled={task.busy} onClick={() => continueMission(m)}>Continue After Approval</button>}
+            <button type="button" disabled={task.busy || policy?.kill_switch} onClick={() => continueMission(m)}>Continue After Approval</button>}
           <button type="button" onClick={() => go(m.target_view, m.target_view === "portfolio" ? "rankings" : undefined)}>
             {targetLabel(m.target_view)}
           </button>

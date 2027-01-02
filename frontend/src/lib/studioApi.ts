@@ -46,6 +46,22 @@ export const studioPost = (path: string, body: unknown = {}) => studioFetch(path
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
 });
 
+export function alphaDatabasePath(filters: Record<string, string>, offset: number, limit: number) {
+  const query = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+  for (const [name, value] of Object.entries(filters)) if (value.trim()) query.set(name, value.trim());
+  return "analytics/alphas?" + query;
+}
+
+export function alphaDossierPath(id: string, legacy = false) {
+  return "analytics/alpha/" + encodeURIComponent(id) + "/dossier" + (legacy ? "?legacy=true" : "");
+}
+
+export function studioJobResult(job: Row) {
+  if (isRow(job.result)) return job.result;
+  try { return object(JSON.parse(str(job.result_json))); }
+  catch { return object(job.result_summary); }
+}
+
 function validIds(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(id => typeof id === "string");
 }

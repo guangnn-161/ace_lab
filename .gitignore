@@ -13,6 +13,8 @@ __pycache__/
 *.pyc
 *.egg-info/
 .pytest_cache/
+.pytest_tmp_*
+.pytest-track4-*
 .ruff_cache/
 pytest-*/
 tmp*/

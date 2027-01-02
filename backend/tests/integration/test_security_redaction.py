@@ -14,9 +14,28 @@ from ace_lab.config import Settings
 from ace_lab.dashboards.parser import DashboardService
 from ace_lab.dashboards.watches import WatchService
 from ace_lab.mcp_server.server import dispatch_tool
+from ace_lab.redaction import redact_obj, redact_text
 from fastapi.testclient import TestClient
 
 _KATYUSHA_TOKEN = "katyusha-super-secret-loopback-token-998877"
+
+
+def test_telegram_cookies_and_verification_secrets():
+    token = "12345678:" + "a" * 26 + "-"
+    raw = (
+        f"{token} https://api.telegram.org/bot{token}/sendMessage api.telegram.org/botshort/path\n"
+        "Cookie: extra=hidden; t=private\nSet-Cookie: other=hidden; Path=/\n"
+        "t=abc sessionid=def SID=ghi ticket_id=xyz biometric_ticket=ticketValue inq_abc123\n"
+        "https://verify.withpersona.com/check?inquiry=private "
+        "https://api.worldquantbrain.com/authentication/secret-link"
+    )
+    cleaned = redact_text(raw)
+    for value in (token, "api.telegram.org", "hidden", "private", "abc", "def", "ghi",
+                  "xyz", "ticketValue", "inq_", "withpersona.com", "/authentication/"):
+        assert value not in cleaned
+    for key in ("Cookie", "Set-Cookie", "sessionid", "SID", "ticket_id", "auth_id"):
+        assert redact_obj({key: "private"}) == {key: "[REDACTED]"}
+    assert redact_text("count=10 status=valid") == "count=10 status=valid"
 
 
 def _assert_no_secrets(text: str, secrets: list[str]) -> None:

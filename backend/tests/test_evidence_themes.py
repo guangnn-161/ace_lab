@@ -44,6 +44,45 @@ def sim(tmp_path):
     return SimulationService(db, brain, Mock(), catalog, RankingsService(db, catalog))
 
 
+@pytest.mark.parametrize("status", ["PENDING", "ERROR", "FAIL"])
+def test_refresh_revokes_passed_gate_and_filters_stale_flags(sim, status):
+    with sim.db.connect() as conn:
+        conn.execute("UPDATE sim_results SET sharpe=2, fitness=2, passed_gate=1")
+    sim.evidence_check(["A"])
+    assert sim.passed_alpha_ids(owner="U") == ["A"]
+    assert sim.rankings.rank_passed_alphas(owner="U")["total_passing"] == 1
+
+    sim.brain.get_submission_checks.return_value = {"checks": [{"name": "X", "status": status}]}
+    sim.evidence_check(["A"])
+    with sim.db.connect() as conn:
+        gate, failed, reasons = conn.execute("SELECT passed_gate, tests_failed, gate_reasons FROM sim_results").fetchone()
+        assert gate == 0 and failed == int(status == "FAIL")
+        assert json.loads(reasons) == ["X" if status == "FAIL" else f"X:{status}"]
+        assert conn.execute("SELECT all_checks_pass FROM alpha_records").fetchone()[0] == 0
+        # Simulate a stale flag left by an older writer.
+        conn.execute("UPDATE sim_results SET passed_gate=1")
+    assert sim.passed_alpha_ids(owner="U") == []
+    assert sim.rankings.rank_passed_alphas(owner="U")["total_passing"] == 0
+
+    sim.brain.get_submission_checks.return_value = {"checks": [THEME_CHECK]}
+    sim.evidence_check(["A"])
+    assert not sim.rankings.alpha_dossier("A", "U")["passed_gate"]
+    sim.brain.get_submission_checks.return_value = {"checks": [{"name": "X", "result": "PASS"}]}
+    sim.evidence_check(["A"])
+    assert sim.passed_alpha_ids(owner="U") == ["A"]
+
+
+def test_passed_queries_guard_unindexed_evidence_by_owner(sim):
+    with sim.db.connect() as conn:
+        evidence = {"submission_tests": [{"name": "X", "status": "pending"}]}
+        conn.execute("UPDATE sim_results SET passed_gate=1, evidence_json=?", (json.dumps(evidence),))
+        conn.execute("INSERT INTO sim_results(alpha_id,alpha_owner,expression,passed_gate) "
+                     "VALUES ('A','other','rank(close)',1)")
+    assert sim.passed_alpha_ids(owner="U") == []
+    assert sim.rankings.rank_passed_alphas(owner="U")["total_passing"] == 0
+    assert sim.passed_alpha_ids(owner="other") == ["A"]
+
+
 def test_summary_uses_max_per_check_and_deduplicates_themes():
     name_only = {"name": "Regional", "multiplier": 4.0}
     checks = [
@@ -105,7 +144,8 @@ def test_evidence_and_dossier_check_telemetry(sim, status):
         "limit": None,
         "value": None,
     }
-    assert dossier["test_counts"]["OTHER"] == int(status == "ERROR")
+    assert dossier["test_counts"]["ERROR"] == int(status == "ERROR")
+    assert dossier["test_counts"]["OTHER"] == 0
 
 
 def test_empty_endpoints_fall_back_to_checks_and_preserve_previous_values(sim):

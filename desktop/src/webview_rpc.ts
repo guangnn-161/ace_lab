@@ -247,10 +247,7 @@ export class WebViewRpcServer {
       const id = crypto.randomUUID();
       if (typeof params.url !== "string" || !allowed(id, params.url)) throw new RpcError(400, "invalid_url");
       const result = await this.views.open({ id, url: params.url });
-      if (params.activate !== false) {
-        this.views.emitNewTab(id);
-        this.views.show({ id });
-      }
+      if (params.activate !== false) this.views.emitNewTab(id);
       return result;
     }
     if (req.url === "/act" && this.state.mode !== "interactive") throw new RpcError(403, "agent_control_disabled");

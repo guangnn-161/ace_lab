@@ -9,9 +9,9 @@ import httpx
 import pytest
 from ace_lab import __version__
 from ace_lab.api.app import create_app
-from ace_lab.mcp_server.server import dispatch_tool
+from ace_lab.mcp_server.server import WEBVIEW_GUIDANCE, dispatch_tool
 from ace_lab.orchestrator.acp_client import ACPClient
-from ace_lab.orchestrator.supervisor import _Active, _Turn
+from ace_lab.orchestrator.supervisor import SUBMISSION_GUIDANCE, _Active, _Turn
 from fastapi.testclient import TestClient
 
 URL = "/api/v1/mcp"
@@ -295,7 +295,12 @@ def test_acp_context_handoff_and_switch(local, prompt):
     assert state.repo.kv_get("thread.handoff." + tid) is True
     state.supervisor.send_message(tid, "start")
     first = prompt.call_args.args[0]
-    assert first.startswith("[ACE Lab Desktop Environment]") and first.index("User:\n") <= 600
+    assert first.startswith("[ACE Lab Desktop Environment]")
+    prefix = first[:first.index("User:\n")]
+    for guidance in (WEBVIEW_GUIDANCE, SUBMISSION_GUIDANCE):
+        assert prefix.count(guidance) == 1
+        prefix = prefix.replace(guidance, "")
+    assert len(prefix) <= 600
     assert "Skills: 13 enabled (ace_lab_list_skills / ace_lab_playbook)\n" in first
     assert "[Conversation Handoff Summary]" not in first
     assert not state.repo.kv_get("thread.handoff." + tid)

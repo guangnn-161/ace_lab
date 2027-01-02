@@ -6,9 +6,10 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
+from .alpha_migrations import apply_schema, migrate_alpha_db, needs_migration
 from .fastexpr import SIGNATURES
 
 # Keep constraints within the subset. External receipt, policy and quote IDs are opaque.
@@ -1025,9 +1026,15 @@ class QuantDB:
         self.path = Path(path)
         self._local = threading.local()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists() and self.path.stat().st_size:
+            with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+                pending = needs_migration(src)
+            if pending:
+                migrate_alpha_db(self.path)
         with self.connect() as conn:
             conn.executescript(_SCHEMA)
             conn.execute("BEGIN IMMEDIATE")
+            apply_schema(conn)
             if not conn.execute("SELECT 1 FROM operator_ref LIMIT 1").fetchone():
                 conn.executemany(
                     "INSERT INTO operator_ref(name,scope,signature,params_json,updated_at) "
